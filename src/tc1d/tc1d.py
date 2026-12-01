@@ -433,14 +433,19 @@ def temp_ss_implicit(
 
 
 def find_lab_depth(
-    x: np.ndarray, temp: np.ndarray, temp_adiabat_nodes: np.ndarray
+    x: np.ndarray,
+    temp: np.ndarray,
+    temp_adiabat_nodes: np.ndarray,
+    moho_depth: float,
 ) -> float:
     """Finds the depth of the lithosphere-asthenosphere boundary (LAB).
 
-    The LAB depth is the shallowest depth where the temperature reaches the mantle
-    adiabat and found using linear interpolation between the nodes. If the
-    model temperature does not reach the adiabat, the LAB is below the base of the
-    model and NaN is returned.
+    The LAB depth is the shallowest depth in the mantle where the temperature
+    reaches the mantle adiabat and found using linear interpolation between the
+    nodes. The LAB depth will be set to the Moho depth if there is no lithospheric
+    mantle in the model. If the model temperature in the mantle does not
+    reach the adiabat, or the model does not include any mantle, the LAB is below
+    the base of the model and NaN is returned.
 
     Parameters
     ----------
@@ -450,6 +455,8 @@ def find_lab_depth(
         Temperatures at the nodes (°C).
     temp_adiabat_nodes : numpy.ndarray
         Mantle adiabat temperatures at the nodes (°C).
+    moho_depth : float
+        Depth of the Moho (m).
 
     Returns
     -------
@@ -457,19 +464,22 @@ def find_lab_depth(
         Depth of the LAB (m), or NaN if the LAB is below the base of the model.
     """
     temp_diff = temp - temp_adiabat_nodes
-    above_adiabat = temp_diff >= 0.0
+    above_adiabat = (temp_diff >= 0.0) & (x > moho_depth)
     if not above_adiabat.any():
         lab_depth = np.nan
     else:
-        # Index of the shallowest node at or above the adiabat
+        # Index of the shallowest mantle node at or above the adiabat
         i = int(np.argmax(above_adiabat))
-        if i == 0:
-            lab_depth = x[0]
+        if i == 0 or temp_diff[i - 1] >= 0.0:
+            # No lithospheric mantle in model
+            lab_depth = moho_depth
         else:
             # Interpolate the depth where the temperature crosses the adiabat
             lab_depth = x[i - 1] + (x[i] - x[i - 1]) * temp_diff[i - 1] / (
                 temp_diff[i - 1] - temp_diff[i]
             )
+            # The LAB cannot be shallower than the Moho
+            lab_depth = max(lab_depth, moho_depth)
     return lab_depth
 
 
@@ -523,11 +533,13 @@ def update_materials(
     """Updates arrays of material properties and finds the lithosphere-asthenosphere
     (LAB) depth.
 
-    The LAB depth is the shallowest depth where the temperature reaches the
-    asthenospheric adiabat (see find_lab_depth()). If the temperature at the base of
-    the model is the adiabat temperature, the LAB depth is the depth of the base of
-    the model. If the temperature does not reach the adiabat, the LAB is below the
-    base of the model and the LAB depth is NaN.
+    The LAB depth is the shallowest depth in the mantle where the temperature
+    reaches the asthenospheric adiabat (see find_lab_depth()). If the temperature at
+    the base of the model is the adiabat temperature, the LAB depth is the depth of
+    the base of the model. If the temperature does not reach the adiabat, the LAB is
+    below the base of the model and the LAB depth is NaN. The asthenospheric
+    conductivity (k_a) is only used when the mantle temperature is at or above the
+    adiabat.
     """
     rho[:] = rho_crust
     rho[x > moho_depth] = rho_mantle
@@ -538,8 +550,8 @@ def update_materials(
 
     interp_temp_prev = linear_interpolator(x, temp_prev)
     temp_stag = interp_temp_prev(xstag)
-    k[temp_stag >= temp_adiabat] = k_a
-    lab_depth = find_lab_depth(x, temp_prev, temp_adiabat_nodes)
+    k[(temp_stag >= temp_adiabat) & (xstag > moho_depth)] = k_a
+    lab_depth = find_lab_depth(x, temp_prev, temp_adiabat_nodes, moho_depth)
 
     heat_prod[:] = heat_prod_crust
     # Make exponential decay in heat production in crust, if enabled
@@ -5157,6 +5169,12 @@ def run_model(params):
     # Compare the basal and mantle adiabat reference temperatures for models that
     # include mantle lithosphere
     has_mantle_lithosphere = moho_depth_init < max_depth
+    if (not has_mantle_lithosphere) and (params["removal_fraction"] > 0.0):
+        raise ValueError(
+            "Mantle lithosphere removal requires a model that includes mantle "
+            "lithosphere, but the initial Moho depth (init_moho_depth) is at or "
+            "below the base of the model (length)."
+        )
     base_at_adiabat = np.isclose(params["temp_base"], params["temp_adiabat_ref"])
     cool_base = (not base_at_adiabat) and (
         params["temp_base"] < params["temp_adiabat_ref"]
@@ -5267,7 +5285,7 @@ def run_model(params):
     if removal_thickness > 0.0:
         init_lab_depth = max_depth - removal_thickness
     else:
-        init_lab_depth = find_lab_depth(x, temp_init, temp_adiabat_nodes)
+        init_lab_depth = find_lab_depth(x, temp_init, temp_adiabat_nodes, moho_depth)
 
     # Echo thermal model values
     if params["verbose"] >= 1 and params["echo_thermal_info"]:

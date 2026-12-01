@@ -2185,7 +2185,7 @@ class TestFindLabDepth:
     def test_constant_adiabat(self, temp_base, expected):
         temp = np.linspace(0.0, temp_base, len(self.x))
         temp_adiabat_nodes = np.full(len(self.x), 1000.0)
-        lab_depth = find_lab_depth(self.x, temp, temp_adiabat_nodes)
+        lab_depth = find_lab_depth(self.x, temp, temp_adiabat_nodes, 0.0)
         assert lab_depth == pytest.approx(expected, nan_ok=True)
 
     def test_sloping_adiabat(self):
@@ -2193,7 +2193,7 @@ class TestFindLabDepth:
         # of 1000 °C at the surface increasing by 5 °C/km cross at 95 km
         temp = 50.0 + 15.0e-3 * self.x
         temp_adiabat_nodes = 1000.0 + 5.0e-3 * self.x
-        lab_depth = find_lab_depth(self.x, temp, temp_adiabat_nodes)
+        lab_depth = find_lab_depth(self.x, temp, temp_adiabat_nodes, 0.0)
         assert lab_depth == pytest.approx(95.0e3)
 
     def test_shallowest_crossing(self):
@@ -2201,8 +2201,29 @@ class TestFindLabDepth:
         # the shallowest crossing (35 km, halfway between 30 and 40 km)
         temp = np.array([0, 300, 600, 900, 1100, 1100, 900, 900, 1100, 1100, 1100.0])
         temp_adiabat_nodes = np.full(len(self.x), 1000.0)
-        lab_depth = find_lab_depth(self.x, temp, temp_adiabat_nodes)
+        lab_depth = find_lab_depth(self.x, temp, temp_adiabat_nodes, 0.0)
         assert lab_depth == pytest.approx(35.0e3)
+
+    @pytest.mark.parametrize(
+        "temp_30km, temp_40km, moho_depth, expected",
+        [
+            # Hot crust (30 km) above a hot mantle (40 km): the LAB is at the Moho
+            (1100.0, 1100.0, 35.0e3, 35.0e3),
+            # The crossing between 40 km (900 °C) and 50 km (1100 °C) is at 45 km,
+            # which is above the Moho at 47 km: the LAB is at the Moho
+            (600.0, 900.0, 47.0e3, 47.0e3),
+            # The crossing at 45 km is below the Moho at 42 km
+            (600.0, 900.0, 42.0e3, 45.0e3),
+            # Crust-only model: no LAB in the model
+            (600.0, 900.0, 100.0e3, np.nan),
+        ],
+    )
+    def test_lab_not_in_crust(self, temp_30km, temp_40km, moho_depth, expected):
+        # Temperatures above the adiabat (1000 °C) below 50 km
+        temp = np.array([0, 200, 400, temp_30km, temp_40km] + [1100] * 6, dtype=float)
+        temp_adiabat_nodes = np.full(len(self.x), 1000.0)
+        lab_depth = find_lab_depth(self.x, temp, temp_adiabat_nodes, moho_depth)
+        assert lab_depth == pytest.approx(expected, nan_ok=True)
 
     @pytest.mark.parametrize(
         "lab_depth, expected",
@@ -2682,3 +2703,59 @@ class TestExplicitUpwinding:
         else:
             gradient = (temp_prev[-1] - temp_prev[-2]) / self.dx
         assert advection_change == pytest.approx(v * gradient * self.dt, rel=1e-9)
+
+
+class TestCrustOnlyModels:
+    """Models without mantle lithosphere (Moho at or below the model base)."""
+
+    def test_no_asthenosphere_conductivity_in_crust(self):
+        # Crust-only model (Moho at the base) with temperatures above the adiabat
+        x = np.linspace(0.0, 40.0e3, 5)
+        xstag = x[:-1] + 5.0e3
+        temp_prev = np.linspace(0.0, 1400.0, 5)
+        props = {
+            "rho": np.zeros(len(x)),
+            "cp": np.zeros(len(x)),
+            "k": np.zeros(len(xstag)),
+            "heat_prod": np.zeros(len(x)),
+            "alphav": np.zeros(len(x)),
+        }
+        _, _, k, _, _, lab_depth = update_materials(
+            x,
+            xstag,
+            40.0e3,
+            2800.0,
+            3300.0,
+            props["rho"],
+            800.0,
+            1000.0,
+            props["cp"],
+            2.5,
+            3.5,
+            props["k"],
+            1.0e-6,
+            -1.0,
+            0.0,
+            props["heat_prod"],
+            2.0e-5,
+            4.0e-5,
+            props["alphav"],
+            np.full(len(xstag), 1000.0),
+            np.full(len(x), 1000.0),
+            temp_prev,
+            20.0,
+        )
+        assert np.all(k == 2.5)
+        assert np.isnan(lab_depth)
+
+    def test_removal_requires_mantle_lithosphere(self, monkeypatch, tmp_path):
+        with pytest.raises(ValueError, match="requires a model with mantle"):
+            run_forward(
+                monkeypatch,
+                tmp_path,
+                length=40.0,
+                init_moho_depth=40.0,
+                temp_base=600.0,
+                removal_fraction=0.5,
+                removal_start_time=0.5,
+            )
