@@ -2749,7 +2749,7 @@ class TestCrustOnlyModels:
         assert np.isnan(lab_depth)
 
     def test_removal_requires_mantle_lithosphere(self, monkeypatch, tmp_path):
-        with pytest.raises(ValueError, match="requires a model with mantle"):
+        with pytest.raises(ValueError, match="requires a model that includes mantle"):
             run_forward(
                 monkeypatch,
                 tmp_path,
