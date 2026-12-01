@@ -2792,6 +2792,8 @@ class TestExplicitStability:
         [
             (0.5, 0.0, "Heat conduction solution unstable"),
             (0.1, 0.5, "Heat advection solution unstable"),
+            # Downward velocities (burial) are checked using their magnitude
+            (0.1, -0.5, "Heat advection solution unstable"),
             # Each value is below its own limit, but 2 * 0.45 + 0.3 = 1.2 > 1
             (0.45, 0.3, "Combined heat conduction and advection"),
         ],
@@ -2831,3 +2833,65 @@ class TestExplicitStability:
             )
         bounded = bool(temp.min() >= -1.0e-12 and temp.max() <= 1.0 + 1.0e-12)
         assert bounded is stable
+
+    @pytest.mark.parametrize(
+        "ero_type, ero_options",
+        [
+            (1, {"ero_option1": -2.0}),
+            (3, {"ero_option1": -2.0, "ero_option2": 1.0}),
+            (4, {"ero_option1": -1.0, "ero_option2": -1.0}),
+            (5, {"ero_option2": -2.0}),
+            (6, {"ero_option1": -0.5, "ero_option3": -2.0}),
+        ],
+    )
+    def test_max_velocity_is_magnitude(self, ero_type, ero_options):
+        """The maximum velocity used for the stability check is a magnitude, also
+        for downward (negative) velocities."""
+        params = init_params(ero_type=ero_type, **ero_options)
+        x = np.linspace(0.0, 100.0e3, 11)
+        _, _, vx_max, _ = calculate_erosion_rate(
+            params,
+            yr2sec(5000.0),
+            myr2sec(10.0),
+            0.0,
+            x,
+            np.zeros(len(x)),
+            0.0,
+            35.0e3,
+            False,
+            0.0,
+        )
+        assert vx_max > 0.0
+
+    @pytest.mark.parametrize("rate2, stable", [(5.0, True), (20.0, False)])
+    def test_velocity_increase_during_run(self, monkeypatch, tmp_path, rate2, stable):
+        """The stability is checked again when the velocity increases during the
+        run, here when a faster second erosion stage starts after 1 Myr.
+
+        With nx = 21 and dt = 80 kyr, 2 * cond_stab is 0.80, and the advection
+        term adds 0.06 at 5 mm/yr and 0.26 at 20 mm/yr.
+        """
+        stages = [
+            {
+                "type": "constant",
+                "unit": "erosion_rate",
+                "duration_myr": 1.0,
+                "parameter1": 0.1,
+            },
+            {
+                "type": "constant",
+                "unit": "erosion_rate",
+                "duration_myr": 1.0,
+                "parameter1": rate2,
+            },
+        ]
+        model = dict(
+            time=2.0, dt=80000.0, ero_type=0, ero_stages=stages, solution_type=1
+        )
+        if stable:
+            run_forward(monkeypatch, tmp_path, **model)
+        else:
+            with pytest.raises(
+                UnstableSolutionError, match="Combined.*20.00 mm/yr at 1.04 Myr"
+            ):
+                run_forward(monkeypatch, tmp_path, **model)

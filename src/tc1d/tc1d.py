@@ -261,13 +261,16 @@ def calculate_explicit_stability(
     criterion uses the critical value for stability cond_crit with the stability
     condition cond_stab = kappa * dt / dx**2 < cond_crit. For advection, the
     advection criterion is checked using the critical value adv_crit with the condition
-    adv_stab = vx * dt / dx < adv_crit. With upwinding for advection, the combined
+    adv_stab = |vx| * dt / dx < adv_crit. With upwinding for advection, the combined
     condition 2 * cond_stab + |adv_stab| < 1 must also be met, as the conduction and
     advection terms together can make the solution unstable even if each is within its
     own limit.
 
     Raises an UnstableSolutionError if any of the conditions are not met. Returns
     cond_stab and adv_stab otherwise.
+
+    In run_model(), the conditions are checked intiallly and again during the time
+    iterations if the velocity increases.
     """
     # Check stability conditions
     kappa_crust = k_crust / (rho_crust * cp_crust)
@@ -279,7 +282,7 @@ def calculate_explicit_stability(
         raise UnstableSolutionError(
             f"Heat conduction solution unstable: {cond_stab:.3f} > {cond_crit:.4f}. Decrease nx or dt."
         )
-    adv_stab = vx * dt / dx
+    adv_stab = abs(vx) * dt / dx
     if adv_stab >= adv_crit:
         raise UnstableSolutionError(
             f"Heat advection solution unstable: {adv_stab:.3f} > {adv_crit:.4f}. Decrease nx, dt, or vx."
@@ -1963,7 +1966,7 @@ def calculate_erosion_rate(
     elif params["ero_type"] == 1:
         vx_array[:] = kilo2base(params["ero_option1"]) / t_total
         vx_surf = vx_array[0]
-        vx_max = vx_surf
+        vx_max = abs(vx_surf)
 
     # BG: Extended step-function erosion model to support multiple intervals
     # Collect erosion thicknesses (odd options) and transition times (even options)
@@ -2032,7 +2035,7 @@ def calculate_erosion_rate(
         else:
             vx_array[:] = max_rate * np.exp(-(current_time - ero_start) / decay_time)
         vx_surf = vx_array[0]
-        vx_max = max_rate
+        vx_max = abs(max_rate)
 
     # Emplacement and erosional removal of a thrust sheet
     elif params["ero_type"] == 4:
@@ -2044,7 +2047,7 @@ def calculate_erosion_rate(
         else:
             vx_array[:] = erosion_magnitude / (t_total - ero_start)
         vx_surf = vx_array[0]
-        vx_max = erosion_magnitude / (t_total - ero_start)
+        vx_max = abs(erosion_magnitude / (t_total - ero_start))
 
     # Emplacement and erosional removal of a thrust sheet
     elif params["ero_type"] == 5:
@@ -2056,7 +2059,7 @@ def calculate_erosion_rate(
         else:
             vx_array[:] = erosion_magnitude / (t_total - ero_start)
         vx_surf = vx_array[0]
-        vx_max = erosion_magnitude / (t_total - ero_start)
+        vx_max = abs(erosion_magnitude / (t_total - ero_start))
 
     # Linear change in erosion rate from a starting rate/time until an ending time
     elif params["ero_type"] == 6:
@@ -2076,7 +2079,7 @@ def calculate_erosion_rate(
         else:
             vx_array[:] = final_rate
         vx_surf = vx_array[0]
-        vx_max = max(init_rate, final_rate)
+        vx_max = max(abs(init_rate), abs(final_rate))
 
     # Convergent / extensional tectonic model
     elif params["ero_type"] == 7:
@@ -5017,9 +5020,11 @@ def run_model(params):
     else:
         fault_depth = 0.0
 
-    # Calculate explicit model stability conditions
+    # Calculate explicit model stability conditions at the start, checked also during
+    # time stepping
     cond_stab = 0.0
     adv_stab = 0.0
+    vx_max_checked = abs(vx_max)
     if params["solution_type"] == 1:
         cond_stab, adv_stab = calculate_explicit_stability(
             vx_max,
@@ -5769,6 +5774,33 @@ def run_model(params):
             # Crank-Nicolson solutions using the current conductivity at the base
             if params["bc_type"] == 2:
                 b_vector[-1] = 2 * milli2base(params["flux_base"]) * dx / k[-1]
+
+            # Check the explicit solution stability if the velocity is larger than
+            # any velocity checked so far
+            if params["solution_type"] == 1:
+                vx_step_max = np.abs(vx_array).max()
+                if vx_step_max > vx_max_checked:
+                    try:
+                        calculate_explicit_stability(
+                            vx_step_max,
+                            params["k_crust"],
+                            params["rho_crust"],
+                            params["cp_crust"],
+                            params["k_mantle"],
+                            params["rho_mantle"],
+                            params["cp_mantle"],
+                            params["k_a"],
+                            dt,
+                            dx,
+                            cond_crit=0.5,
+                            adv_crit=0.5,
+                        )
+                    except UnstableSolutionError as e:
+                        raise UnstableSolutionError(
+                            f"{e} Velocity of {vx_step_max / mmyr2ms(1):.2f} mm/yr "
+                            f"at {curtime / myr2sec(1):.2f} Myr."
+                        ) from None
+                    vx_max_checked = vx_step_max
 
             # Calculate updated temperatures
             if params["solution_type"] == 1:
