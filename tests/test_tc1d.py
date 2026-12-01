@@ -12,6 +12,7 @@ from tc1d.tc1d import (
     deg2rad,
     round_to_base,
     calculate_eu,
+    calculate_explicit_stability,
     read_ero_stages_from_yaml,
     erosion_constant,
     erosion_linear,
@@ -43,6 +44,7 @@ from tc1d.tc1d import (
     temp_transient_explicit,
     temp_transient_implicit,
     update_materials,
+    UnstableSolutionError,
 )
 from tc1d.tc1d_cli import (
     _apply_yaml_to_args,
@@ -71,7 +73,7 @@ age calculations are in test_ages.py.
 
 # Thermal
 - calculate_heat_flow
-- calculate_explicit_stability
+* calculate_explicit_stability
 - adiabat
 * temp_ss_implicit
 * define_bc_rows
@@ -2759,3 +2761,73 @@ class TestCrustOnlyModels:
                 removal_fraction=0.5,
                 removal_start_time=0.5,
             )
+
+
+class TestExplicitStability:
+    """Stability conditions for the explicit solution.
+
+    With kappa = 1e-6 m^2/s and dx = 1 km, the time step and velocity are chosen
+    to give the conduction (cond_stab = kappa * dt / dx**2) and advection
+    (adv_stab = vx * dt / dx) stability values.
+    """
+
+    kappa = 1.0e-6
+    dx = 1000.0
+
+    def _check(self, cond_stab, adv_stab):
+        dt = cond_stab * self.dx**2 / self.kappa
+        vx = adv_stab * self.dx / dt
+        # k = 3 W/m/K, rho = 3000 kg/m^3, cp = 1000 J/kg/K give kappa = 1e-6 m^2/s
+        return calculate_explicit_stability(
+            vx, 3.0, 3000.0, 1000.0, 3.0, 3000.0, 1000.0, 3.0, dt, self.dx, 0.5, 0.5
+        )
+
+    def test_stable(self):
+        cond_stab, adv_stab = self._check(0.3, 0.2)
+        assert cond_stab == pytest.approx(0.3)
+        assert adv_stab == pytest.approx(0.2)
+
+    @pytest.mark.parametrize(
+        "cond_stab, adv_stab, message",
+        [
+            (0.5, 0.0, "Heat conduction solution unstable"),
+            (0.1, 0.5, "Heat advection solution unstable"),
+            # Each value is below its own limit, but 2 * 0.45 + 0.3 = 1.2 > 1
+            (0.45, 0.3, "Combined heat conduction and advection"),
+        ],
+    )
+    def test_unstable(self, cond_stab, adv_stab, message):
+        with pytest.raises(UnstableSolutionError, match=message):
+            self._check(cond_stab, adv_stab)
+
+    @pytest.mark.parametrize(
+        "cond_stab, adv_stab, stable",
+        [(0.45, 0.09, True), (0.3, 0.39, True), (0.45, 0.3, False)],
+    )
+    def test_explicit_solution_bounded(self, cond_stab, adv_stab, stable):
+        """Temperatures stay within their initial range only if the combined
+        condition is met (here for an alternating, highly unstable profile)."""
+        nx = 51
+        dt = cond_stab * self.dx**2 / self.kappa
+        vx = adv_stab * self.dx / dt
+        temp = np.where(np.arange(nx) % 2 == 0, 1.0, 0.0)
+        temp[0] = temp[-1] = 0.0
+        for _ in range(200):
+            temp = temp_transient_explicit(
+                nx,
+                self.dx,
+                dt,
+                temp,
+                np.zeros(nx),
+                1,
+                0.0,
+                0.0,
+                0.0,
+                np.full(nx, vx),
+                np.full(nx, 3000.0),
+                np.full(nx, 1000.0),
+                np.full(nx - 1, 3.0),
+                np.zeros(nx),
+            )
+        bounded = bool(temp.min() >= -1.0e-12 and temp.max() <= 1.0 + 1.0e-12)
+        assert bounded is stable

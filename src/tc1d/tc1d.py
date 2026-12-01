@@ -219,6 +219,10 @@ def echo_model_info(
         print(
             f"- Advective stability: {(adv_stab < adv_crit)} ({adv_stab:.3f} < {adv_crit:.4f})"
         )
+        combined_stab = 2.0 * cond_stab + abs(adv_stab)
+        print(
+            f"- Combined stability: {(combined_stab < 1.0)} (2 x {cond_stab:.3f} + {abs(adv_stab):.3f} = {combined_stab:.3f} < 1.0000)"
+        )
     print(f"- Basal boundary condition: {boundary_condition_types[bc_type]}")
 
     # Output erosion model
@@ -251,6 +255,20 @@ def calculate_explicit_stability(
     cond_crit: float,
     adv_crit: float,
 ) -> Tuple[float, float]:
+    """Checks the stability of the explicit solution.
+
+    The conduction and advection terms are checked separately. The conduction
+    criterion uses the critical value for stability cond_crit with the stability
+    condition cond_stab = kappa * dt / dx**2 < cond_crit. For advection, the
+    advection criterion is checked using the critical value adv_crit with the condition
+    adv_stab = vx * dt / dx < adv_crit. With upwinding for advection, the combined
+    condition 2 * cond_stab + |adv_stab| < 1 must also be met, as the conduction and
+    advection terms together can make the solution unstable even if each is within its
+    own limit.
+
+    Raises an UnstableSolutionError if any of the conditions are not met. Returns
+    cond_stab and adv_stab otherwise.
+    """
     # Check stability conditions
     kappa_crust = k_crust / (rho_crust * cp_crust)
     kappa_mantle = k_mantle / (rho_mantle * cp_mantle)
@@ -265,6 +283,14 @@ def calculate_explicit_stability(
     if adv_stab >= adv_crit:
         raise UnstableSolutionError(
             f"Heat advection solution unstable: {adv_stab:.3f} > {adv_crit:.4f}. Decrease nx, dt, or vx."
+        )
+    # Combined conduction and advection stability condition
+    combined_stab = 2.0 * cond_stab + abs(adv_stab)
+    if combined_stab >= 1.0:
+        raise UnstableSolutionError(
+            f"Combined heat conduction and advection solution unstable: "
+            f"2 x {cond_stab:.3f} + {abs(adv_stab):.3f} = {combined_stab:.3f} > 1.0000. "
+            "Decrease nx, dt, or vx."
         )
 
     return cond_stab, adv_stab
