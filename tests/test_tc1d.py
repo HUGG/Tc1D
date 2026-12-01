@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import argparse
+import tcages
 import ast
 import inspect
 import textwrap
@@ -1442,7 +1443,10 @@ class TestCrashFixes:
         summary = (tmp_path / "csv" / "age_summary.csv").read_text().splitlines()
         assert len(summary) == 3  # header and the two samples
 
-    def test_na_continues_after_failed_model(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize(
+        "error", [ValueError, UnstableSolutionError, tcages.TcagesError]
+    )
+    def test_na_continues_after_failed_model(self, monkeypatch, tmp_path, error):
         """Models that fail during an NA inversion should be rejected, not stop
         the inversion. The search and appraisal are replaced by simple stand-ins
         so that only the objective function is tested."""
@@ -1455,7 +1459,7 @@ class TestCrashFixes:
         # ero_option1 as the misfit
         def fake_run_model(params):
             if params["ero_option1"] > 5.0:
-                raise ValueError("test model failure")
+                raise error("test model failure")
             return params["ero_option1"]
 
         class FakeSearcher:
@@ -1559,6 +1563,37 @@ class TestLogFile:
         )
         _, data = self._read_log(tmp_path / "csv" / "tc1d_batch_log.csv")
         assert [row[0] for row in data] == ["M0001", "M0002"]
+
+    def test_batch_continues_after_failed_age_calculation(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """A failed age calculation (tcages.TcagesError) should make only that
+        model fail in a batch run."""
+        import tc1d.tc1d as tc1d_module
+
+        he_ages = tc1d_module.he_ages
+        calls = []
+
+        # Age calculation stand-in: fails for the first model only
+        def failing_he_ages(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise tcages.TcagesError("test age calculation failure")
+            return he_ages(*args, **kwargs)
+
+        monkeypatch.setattr(tc1d_module, "he_ages", failing_he_ages)
+        run_forward(
+            monkeypatch, tmp_path, run_type="batch", ero_option1=[1.0, 2.0], verbose=1
+        )
+        output = capsys.readouterr().out
+        assert "Model 1/2 (ero_option1=1.0): FAILED (test age calculation" in output
+        assert "1 succeeded,    1 failed" in output
+        header, data = self._read_log(tmp_path / "csv" / "tc1d_batch_log.csv")
+        assert [row[0] for row in data] == ["M0001", "M0002"]
+        # Output values are only written for the model that succeeded
+        final_moho = header.index("Final Moho depth (km)")
+        assert data[0][final_moho] == ""
+        assert float(data[1][final_moho]) > 0.0
 
     @pytest.mark.parametrize("run_type", ["na", "mcmc"])
     def test_inversion_log(self, monkeypatch, tmp_path, run_type):

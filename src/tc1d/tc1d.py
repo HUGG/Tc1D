@@ -48,6 +48,11 @@ class UnstableSolutionError(Exception):
     pass
 
 
+# Error types that make an individual model fail. Batch runs and NA inversions
+# record these models as failed and continue with the next model.
+MODEL_ERRORS = (ValueError, UnstableSolutionError, tcages.TcagesError)
+
+
 # Screen output
 def vprint(params: dict, level: int, *args, **kwargs) -> None:
     """Prints a message if the verbosity level is at least `level`.
@@ -3659,11 +3664,8 @@ def batch_run(params, batch_params):
             run_model(copy_params_for_silent_run(params))
             vprint(params, 2, f"Model {i + 1}/{n_models} ({model_text}): complete")
             success += 1
-        # TODO: Should make a complete list of exceptions to catch
-        except (ValueError, UnstableSolutionError) as e:
+        except MODEL_ERRORS as e:
             vprint(params, 1, f"Model {i + 1}/{n_models} ({model_text}): FAILED ({e})")
-            # FIXME: outfile is not defined when models crash...
-            # Should this also be handled in log_output()?
             # Output values are left empty for failed models
             with open(outfile, "a+") as f:
                 f.write(
@@ -3825,7 +3827,7 @@ def batch_run_na(params, batch_params):
         # Reject models that fail (like done for batch runs and MCMC)
         try:
             misfit = run_model(copy_params_for_silent_run(params))
-        except (ValueError, UnstableSolutionError) as e:
+        except MODEL_ERRORS as e:
             vprint(params, 1, f"[ERROR] run_model failed for {values_text}: {e}")
             return 1e10
 
