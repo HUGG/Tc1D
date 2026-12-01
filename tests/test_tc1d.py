@@ -1909,13 +1909,32 @@ class TestTimePadding:
     """Time padding of thermal histories."""
 
     @pytest.mark.parametrize(
-        "pad_time, expected", [(0.0, []), (3.0, [11.0, 12.0, 13.0])]
+        "pad_time, expected",
+        [
+            (0.0, []),
+            (3.0, [11.0, 12.0, 13.0]),
+            # The last point is at pad_time, also when it is not a whole number
+            (0.5, [10.5]),
+            (2.5, [11.0, 12.0, 12.5]),
+            (2.95, [11.0, 12.0, 12.95]),
+            # Increments within 1 kyr of pad_time are skipped
+            (3.0005, [11.0, 12.0, 13.0005]),
+        ],
     )
     def test_pad_times(self, pad_time, expected):
         time_ma = np.array([10.0, 5.0, 0.0])
         pad_times = get_pad_times({"pad_time": pad_time}, time_ma)
         assert len(pad_times) == len(expected)
         assert np.allclose(pad_times, expected)
+
+    @pytest.mark.parametrize("pad_time", [0.5, 2.5])
+    def test_padding_added_to_unreset_ages(self, pad_time):
+        """Ages that are not reset (cooling from 40 °C) should be older by the
+        padding time, also when it is not a whole number of Myr."""
+        unpadded = linear_cooling_ages(40.0, 20.0, 201, 5000.0)
+        padded = linear_cooling_ages(40.0, 20.0, 201, 5000.0, pad_time=pad_time)
+        for age in ["corr_zhe_age", "zft_age"]:
+            assert padded[age] - unpadded[age] == pytest.approx(pad_time, abs=0.05)
 
     def test_tt_path_with_padding(self):
         params = init_params(pad_time=2.0)

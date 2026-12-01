@@ -930,9 +930,11 @@ def get_pad_times(params: dict, time_ma: np.ndarray) -> np.ndarray:
     """Returns the time points used to pad a thermal history.
 
     If pad_time is greater than zero, time is added in 1 Myr increments to the oldest
-    point in the history, increasing the effective runtime by pad_time Myr. Only points
-    older than the oldest point are used, as repeated time points cause the RDAAM
-    calculation to fail.
+    point in the history, increasing the effective runtime by pad_time Myr. Thus, the
+    thermal history will start pad_time Myr before the thermal model starting time.
+    Only points older than the oldest point are used, and increments within 1 kyr of
+    the oldest point are skipped, as repeated time points cause the RDAAM calculation
+    to fail.
 
     Parameters
     ----------
@@ -949,8 +951,11 @@ def get_pad_times(params: dict, time_ma: np.ndarray) -> np.ndarray:
     """
     if params["pad_time"] > 0.0:
         oldest_time = time_ma.max()
-        pad_times = np.arange(oldest_time, oldest_time + params["pad_time"] + 0.1, 1.0)
-        pad_times = pad_times[pad_times > oldest_time]
+        # 1 Myr increments, skipping any increment within 1 kyr of pad_time
+        pad_offsets = np.arange(1.0, params["pad_time"], 1.0)
+        pad_offsets = pad_offsets[pad_offsets < params["pad_time"] - 1.0e-3]
+        # Last point at pad_time
+        pad_times = oldest_time + np.append(pad_offsets, params["pad_time"])
     else:
         pad_times = np.array([])
     return pad_times
