@@ -7730,13 +7730,13 @@ def run_model(params):
             # Create array of predicted age radius values
             pred_radius = np.empty(len(obs_ages))
             if len(params["obs_ahe"]) > 0:
-                pred_radius[np.strings.lower(obs_age_types) == "ahe"] = params["ap_rad"]
+                pred_radius[obs_age_types == "AHe"] = params["ap_rad"]
             if len(params["obs_aft"]) > 0:
-                pred_radius[np.strings.lower(obs_age_types) == "aft"] = None
+                pred_radius[obs_age_types == "AFT"] = None
             if len(params["obs_zhe"]) > 0:
-                pred_radius[np.strings.lower(obs_age_types) == "zhe"] = params["zr_rad"]
+                pred_radius[obs_age_types == "ZHe"] = params["zr_rad"]
             if len(params["obs_zft"]) > 0:
-                pred_radius[np.strings.lower(obs_age_types) == "zft"] = None
+                pred_radius[obs_age_types == "ZFT"] = None
             pred_radius = pred_radius.astype("str")
             pred_radius[pred_radius == "nan"] = ""
         # Create output list, rounding predicted ages to 2 decimals

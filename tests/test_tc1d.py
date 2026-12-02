@@ -3215,3 +3215,47 @@ class TestRemovedTemperatureOptions:
                 assert f"{key}=True in the YAML input file will be ignored" in err
             else:
                 assert key not in err
+
+
+class TestAgeSummary:
+    def test_summary_for_measured_ages_from_parameters(self, monkeypatch, tmp_path):
+        """The age summary for measured ages given as parameters (not in an age
+        data file) should include the predicted age eU and grain radius for
+        (U-Th)/He ages, and leave them empty for fission-track ages."""
+        import csv
+
+        params = run_forward(
+            monkeypatch,
+            tmp_path,
+            obs_ahe=[1.0],
+            obs_ahe_stdev=[0.1],
+            obs_aft=[2.0],
+            obs_aft_stdev=[0.2],
+            obs_zhe=[3.0],
+            obs_zhe_stdev=[0.3],
+            obs_zft=[4.0],
+            obs_zft_stdev=[0.4],
+            write_age_output=True,
+        )
+        with open(tmp_path / "csv" / "age_summary.csv") as f:
+            rows = {row["Age type"]: row for row in csv.DictReader(f)}
+        assert list(rows) == ["AHe", "AFT", "ZHe", "ZFT"]
+        expected = {
+            "AHe": (
+                calculate_eu(params["ap_uranium"], params["ap_thorium"]),
+                params["ap_rad"],
+            ),
+            "ZHe": (
+                calculate_eu(params["zr_uranium"], params["zr_thorium"]),
+                params["zr_rad"],
+            ),
+        }
+        for age_type, row in rows.items():
+            eu = row["Predicted age eU (ppm)"]
+            radius = row["Predicted age grain radius (um)"]
+            if age_type in expected:
+                assert float(eu) == pytest.approx(expected[age_type][0])
+                assert float(radius) == pytest.approx(expected[age_type][1])
+            else:
+                assert eu == ""
+                assert radius == ""
