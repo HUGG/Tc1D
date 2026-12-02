@@ -4918,7 +4918,7 @@ def check_starting_depths(
         if depth > max_depth and not (fixed_moho and moho_depth <= max_depth):
             raise ValueError(
                 f"The sample reaching the surface at {surface_time} Ma would start "
-                f"{depth / kilo2base(1):.2f} km below the base of the model "
+                f"{(depth - max_depth) / kilo2base(1):.2f} km below the base of the model "
                 f"({max_depth / kilo2base(1):.1f} km). Increase the model thickness "
                 "(length) or reduce the exhumation magnitude."
             )

@@ -3293,7 +3293,8 @@ class TestStartingDepths:
 
     def test_below_base(self):
         with pytest.raises(
-            ValueError, match="at 0.0 Ma would start at 130.00 km depth, below the base"
+            ValueError,
+            match="at 0.0 Ma would start 5.00 km below the base of the model",
         ):
             check_starting_depths(
                 np.array([2000.0, 130.0e3]), self.SURFACE_TIMES, 125.0e3, False, 35.0e3
@@ -3305,7 +3306,7 @@ class TestStartingDepths:
             # Burial instead of exhumation
             (-0.5, "would start 0.50 km above the model surface"),
             # More exhumation than the model thickness (125 km)
-            (150.0, "would start at 150.00 km depth, below the base of the model"),
+            (150.0, "would start 25.00 km below the base of the model"),
         ],
     )
     def test_forward_model(self, monkeypatch, tmp_path, ero_option1, message):
