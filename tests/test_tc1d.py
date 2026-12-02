@@ -2949,3 +2949,145 @@ class TestExplicitStability:
                 UnstableSolutionError, match="Combined.*20.00 mm/yr at 1.04 Myr"
             ):
                 run_forward(monkeypatch, tmp_path, **model)
+
+
+class TestInversionLimits:
+    """Limits on the total exhumation and burial in NA and MCMC inversions only
+    apply to the step-function erosion model (ero_type 2), where ero_option1, 3,
+    5, 7 and 9 are thicknesses."""
+
+    @pytest.mark.parametrize(
+        "ero_type, fixed, names, bounds, x, expected",
+        [
+            # Fault dip angle (ero_option3) for ero_type 7 is not limited
+            (7, {"ero_option1": 5.0}, ["ero_option3"], [(30.0, 60.0)], [45.0], 0.0),
+            # Negative rates for ero_type 6 are not rejected
+            (
+                6,
+                {},
+                ["ero_option1", "ero_option3"],
+                [(-1.0, 1.0), (-3.0, 3.0)],
+                [-0.5, -2.0],
+                0.0,
+            ),
+            # ero_type 2: total exhumation within 35 km is accepted
+            (2, {"ero_option1": 20.0}, ["ero_option3"], [(0.0, 30.0)], [10.0], 0.0),
+            # ero_type 2: total exhumation over 35 km is rejected
+            (
+                2,
+                {"ero_option1": 20.0},
+                ["ero_option3"],
+                [(0.0, 30.0)],
+                [20.0],
+                -np.inf,
+            ),
+            # ero_type 2: net burial (sample above the surface) is rejected
+            (
+                2,
+                {},
+                ["ero_option1", "ero_option3"],
+                [(-10.0, 10.0), (-10.0, 10.0)],
+                [-5.0, 2.0],
+                -np.inf,
+            ),
+        ],
+    )
+    def test_mcmc_prior(self, monkeypatch, ero_type, fixed, names, bounds, x, expected):
+        import tc1d.tc1d as tc1d_module
+
+        monkeypatch.setattr(tc1d_module, "global_bounds", bounds)
+        monkeypatch.setattr(tc1d_module, "global_param_names", names)
+        monkeypatch.setattr(
+            tc1d_module, "global_params", init_params(ero_type=ero_type, **fixed)
+        )
+        assert tc1d_module.log_prior(np.array(x)) == expected
+
+    @staticmethod
+    def _na_values(monkeypatch, tmp_path, erosion_model, samples, keys):
+        """Runs an NA inversion with the given samples and returns the values of
+        keys passed to the forward model for each sample."""
+        import matplotlib
+        import tc1d.tc1d as tc1d_module
+
+        matplotlib.use("Agg")
+        used = []
+
+        def fake_run_model(params):
+            used.append([params[key] for key in keys])
+            return 1.0
+
+        class FakeSearcher:
+            def __init__(self, objective, ns, nr, ni, n, bounds):
+                self.objective = objective
+                self.ni = ni
+                self.bounds = bounds
+
+            def run(self):
+                self.samples = np.array(samples)
+                self.objectives = np.array([self.objective(x) for x in self.samples])
+
+        class FakeAppraiser:
+            def __init__(self, initial_ensemble, log_ppd, bounds, **kwargs):
+                ndim = initial_ensemble.shape[1]
+                self.samples = initial_ensemble
+                self.mean = initial_ensemble.mean(axis=0)
+                self.sample_mean_error = np.zeros(ndim)
+                self.covariance = np.atleast_2d(np.cov(initial_ensemble.T))
+                self.sample_covariance_error = np.zeros((ndim, ndim))
+
+            def run(self):
+                pass
+
+        monkeypatch.setattr(tc1d_module, "run_model", fake_run_model)
+        monkeypatch.setattr(tc1d_module, "NASearcher", FakeSearcher)
+        monkeypatch.setattr(tc1d_module, "NAAppraiser", FakeAppraiser)
+        config = cli_config(
+            "na",
+            erosion_model,
+            general={"verbose": 0},
+            plotting={"no_display_plots": True},
+        )
+        run_cli(monkeypatch, tmp_path, config, run_drivers=True)
+        return used
+
+    def test_na_ero_type7_not_limited(self, monkeypatch, tmp_path):
+        """Fault dip angles (ero_option3) for ero_type 7 should be used as sampled."""
+        erosion_model = {
+            "ero_type": 7,
+            "ero_option1": [1.0, 5.0],
+            "ero_option2": 0.5,
+            "ero_option3": [30.0, 60.0],
+            "ero_option4": 30.0,
+        }
+        # Slip rate (ero_option1) and dip angle (ero_option3)
+        samples = [[5.0, 30.0], [4.0, 45.0], [2.0, 60.0], [3.0, 35.0]]
+        used = self._na_values(
+            monkeypatch,
+            tmp_path,
+            erosion_model,
+            samples,
+            ["ero_option1", "ero_option3"],
+        )
+        np.testing.assert_allclose(used, samples)
+
+    def test_na_ero_type2_limited(self, monkeypatch, tmp_path):
+        """The thickness of the second interval (ero_option3) for ero_type 2 should
+        be limited so that the total exhumation is at most 35 km."""
+        erosion_model = {
+            "ero_type": 2,
+            "ero_option1": [10.0, 30.0],
+            "ero_option2": 5.0,
+            "ero_option3": [0.0, 30.0],
+        }
+        # Thicknesses of the first (ero_option1) and second (ero_option3) intervals
+        samples = [[20.0, 10.0], [15.0, 25.0], [25.0, 5.0], [30.0, 10.0]]
+        used = self._na_values(
+            monkeypatch,
+            tmp_path,
+            erosion_model,
+            samples,
+            ["ero_option1", "ero_option3"],
+        )
+        # ero_option3 is limited to 35 km - ero_option1
+        expected = [[20.0, 10.0], [15.0, 20.0], [25.0, 5.0], [30.0, 5.0]]
+        np.testing.assert_allclose(used, expected)
