@@ -3091,3 +3091,45 @@ class TestInversionLimits:
         # ero_option3 is limited to 35 km - ero_option1
         expected = [[20.0, 10.0], [15.0, 20.0], [25.0, 5.0], [30.0, 5.0]]
         np.testing.assert_allclose(used, expected)
+
+
+class TestSingleParameterInversion:
+    @pytest.mark.parametrize(
+        "run_type, plot_file",
+        [("na", "na_histograms.png"), ("mcmc", "mcmc_corner.png")],
+    )
+    def test_inversion_with_one_parameter(
+        self, monkeypatch, tmp_path, run_type, plot_file
+    ):
+        """NA and MCMC inversions should work (including their plots) when only
+        one parameter is inverted."""
+        import matplotlib
+
+        matplotlib.use("Agg")
+        config = cli_config(
+            run_type,
+            {"ero_type": 1, "ero_option1": [0.5, 2.0]},
+            general={"verbose": 0},
+            geometry_time={"time": 1.0, "dt": 20000.0, "nx": 21},
+            observations={"obs_age_file": TestLogFile.OBS_AGE_FILE},
+            plotting={"no_plot_results": True, "no_display_plots": True},
+            output={"save_plots": True},
+            inversion={
+                "neighbourhood_algorithm": {
+                    "na_ns": 2,
+                    "na_nr": 1,
+                    "na_ni": 2,
+                    "na_n": 1,
+                    "na_n_resample": 4,
+                    "na_n_walkers": 1,
+                },
+                "mcmc": {
+                    "mcmc_nwalkers": 4,
+                    "mcmc_nsteps": 2,
+                    "mcmc_discard": 0,
+                    "mcmc_thin": 1,
+                },
+            },
+        )
+        run_cli(monkeypatch, tmp_path, config, run_drivers=True)
+        assert (tmp_path / "png" / plot_file).exists()

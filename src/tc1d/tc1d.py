@@ -4319,12 +4319,16 @@ def batch_run_na(params, batch_params):
             plt.close()
 
     # BG: Plot univariate histograms for each inverted parameter
-    fig, axs = plt.subplots(nparams, 1, figsize=(5, 2.5 * nparams), tight_layout=True)
+    # (squeeze=False keeps axs as an array even when there is only one parameter)
+    fig, axs = plt.subplots(
+        nparams, 1, figsize=(5, 2.5 * nparams), tight_layout=True, squeeze=False
+    )
     for i in range(nparams):
-        axs[i].hist(searcher.samples[:, i], bins=15, color="grey", edgecolor="black")
-        axs[i].set_xlabel(paramkeys[i])
-        axs[i].set_ylabel("Count")
-        axs[i].set_title(f"Histogram of {paramkeys[i]}")
+        ax = axs[i, 0]
+        ax.hist(searcher.samples[:, i], bins=15, color="grey", edgecolor="black")
+        ax.set_xlabel(paramkeys[i])
+        ax.set_ylabel("Count")
+        ax.set_title(f"Histogram of {paramkeys[i]}")
 
     plt.suptitle("Parameter distributions from NA search", y=1.02)
     if params["save_plots"]:
@@ -4775,14 +4779,23 @@ def batch_run_mcmc(params, batch_params):
 
     # BG: Use corner plot to visualize marginal distributions and parameter correlations
     # TODO: Define variable for plot if modifying plot format
-    corner.corner(
+    # corner fails to plot the best values (truths) for a single parameter, so the
+    # best value is plotted separately in that case
+    if ndim > 1:
+        corner_truths = best
+    else:
+        corner_truths = None
+    fig = corner.corner(
         flat_samples,
         labels=param_names,
-        truths=best,
+        truths=corner_truths,
         show_titles=True,
         title_fmt=".2f",
         title_kwargs={"fontsize": 10},
     )
+    if ndim == 1:
+        # Same color corner uses for the best values (truths)
+        fig.axes[0].axvline(best[0], color="#4682b4")
     if params["save_plots"]:
         savefile = wd / "png" / "mcmc_corner.png"
         plt.savefig(savefile, dpi=300)
