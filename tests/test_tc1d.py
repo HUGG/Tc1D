@@ -178,16 +178,24 @@ def run_forward(monkeypatch, tmp_path, **kwargs):
     return params
 
 
+# Measured ages used for inversions in the tests
+SAMPLE_DATA_FILE = str(Path(__file__).parent.parent / "data" / "sample_data.csv")
+
+
 def cli_config(run_type, erosion_model, general=None, **sections):
     """Returns the contents of a tc1d-cli YAML input file as a dictionary.
 
     Additional values for the general section can be given in `general`, and
-    other sections can be given as keyword arguments.
+    other sections can be given as keyword arguments. Inversions (NA and MCMC)
+    use the measured ages in SAMPLE_DATA_FILE unless the observations section
+    is given.
     """
     config = {
         "general": {"run_type": run_type, **(general or {})},
         "erosion_model": erosion_model,
     }
+    if run_type in ["na", "mcmc"]:
+        config["observations"] = {"obs_age_file": SAMPLE_DATA_FILE}
     config.update(sections)
     return config
 
@@ -1023,8 +1031,12 @@ class TestCheckRunType:
     ]
 
     @staticmethod
-    def _params(run_type, ero_type=1, ero_stages_template=None):
-        params = init_params(run_type=run_type, ero_type=ero_type)
+    def _params(run_type, ero_type=1, ero_stages_template=None, **kwargs):
+        # Inversions require measured ages
+        if run_type in ["na", "mcmc"]:
+            kwargs.setdefault("obs_ahe", [5.0])
+            kwargs.setdefault("obs_ahe_stdev", [0.5])
+        params = init_params(run_type=run_type, ero_type=ero_type, **kwargs)
         params["ero_stages_template"] = ero_stages_template
         return params
 
@@ -1059,6 +1071,39 @@ class TestCheckRunType:
         # Range with more than two values
         with pytest.raises(ValueError, match="ero_option1 has 3 values"):
             check_run_type(self._params(run_type), {"ero_option1": [5.0, 10.0, 20.0]})
+
+    @pytest.mark.parametrize("run_type", ["na", "mcmc"])
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            # Measured ages given as parameters or in an age data file
+            ({"obs_aft": [5.0], "obs_aft_stdev": [0.5]}, None),
+            ({"obs_age_file": "ages.csv"}, None),
+            # No measured ages
+            ({}, "requires measured ages"),
+            # Ages are not calculated
+            (
+                {"obs_ahe": [5.0], "obs_ahe_stdev": [0.5], "calc_ages": False},
+                "requires thermochronometer ages to be calculated",
+            ),
+        ],
+    )
+    def test_inversions_require_measured_ages(self, run_type, kwargs, message):
+        params = init_params(run_type=run_type, **kwargs)
+        batch_params = {"ero_option1": [5.0, 10.0]}
+        if message is None:
+            check_run_type(params, batch_params)
+        else:
+            with pytest.raises(ValueError, match=message):
+                check_run_type(params, batch_params)
+
+    @pytest.mark.parametrize("run_type", ["na", "mcmc"])
+    def test_cli_inversion_without_measured_ages(self, monkeypatch, tmp_path, run_type):
+        config = cli_config(
+            run_type, {"ero_type": 1, "ero_option1": [1.0, 5.0]}, observations={}
+        )
+        with pytest.raises(ValueError, match="requires measured ages"):
+            run_cli(monkeypatch, tmp_path, config)
 
     def test_prep_model_function_call(self, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)
@@ -1637,6 +1682,25 @@ class TestLogFile:
         _, data = self._read_log(tmp_path / "csv" / "tc1d_batch_log.csv")
         # Models run during inversions are not given model IDs
         assert set(row[0] for row in data) == {""}
+
+    def test_no_misfit_without_measured_ages(self, monkeypatch, tmp_path):
+        """The placeholder misfit in the log file (-9999.0) should not be returned
+        as the misfit when there are no measured ages."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "csv").mkdir()
+        params = init_params(
+            time=1.0,
+            dt=20000.0,
+            nx=21,
+            ero_type=1,
+            ero_option1=2.0,
+            plot_results=False,
+            verbose=0,
+            log_output=True,
+        )
+        assert run_model(params) is None
+        header, data = self._read_log(tmp_path / "csv" / params["log_file"])
+        assert float(dict(zip(header, data[0]))["Misfit"]) == -9999.0
 
     @pytest.mark.parametrize("age_types", [["AHe", "ZHe"], ["ZHe"]])
     def test_measured_ages_in_log(self, monkeypatch, tmp_path, age_types):

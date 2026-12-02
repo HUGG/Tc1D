@@ -3196,8 +3196,9 @@ def check_run_type(params: dict, batch_params: dict) -> None:
 
     - forward: all parameters must have a single value
     - batch: at least one parameter must have more than one value
-    - na/mcmc: at least one parameter range must be given to invert, and each
-      range must have two values (minimum and maximum)
+    - na/mcmc: at least one parameter range must be given to invert, each range
+      must have two values (minimum and maximum), and ages must be calculated and
+      measured ages provided
 
     Parameters
     ----------
@@ -3258,6 +3259,21 @@ def check_run_type(params: dict, batch_params: dict) -> None:
             raise ValueError(
                 f"Run type '{run_type}' requires at least one parameter range to "
                 "run an inversion. This should be given as two values (minimum and maximum)."
+            )
+
+        # Inversions must compare predicted and measured ages
+        if not params["calc_ages"]:
+            raise ValueError(
+                f"Run type '{run_type}' requires thermochronometer ages to be "
+                "calculated, but age calculation is not enabled (calc_ages is False)."
+            )
+        obs_keys = ["obs_ahe", "obs_aft", "obs_zhe", "obs_zft"]
+        has_obs_ages = any(len(params[key]) > 0 for key in obs_keys)
+        if not (has_obs_ages or len(params["obs_age_file"]) > 0):
+            raise ValueError(
+                f"Run type '{run_type}' requires measured ages to calculate a misfit. "
+                "Provide an age data file (obs_age_file) or measured ages and their "
+                "standard deviations (e.g., obs_ahe and obs_ahe_stdev)."
             )
 
 
@@ -7665,11 +7681,14 @@ def run_model(params):
                 obs_zft_stdev = params["obs_zft_stdev"][0]
 
         # Define misfit details for output
+        # A separate variable is used for the misfit in the log file so that the
+        # placeholder value (-9999.0) is not reported as a misfit
         if (num_passed_ages == 0) and (num_file_ages == 0):
-            misfit = -9999.0
+            log_misfit = -9999.0
             misfit_type = -9999.0
             misfit_ages = 0
         else:
+            log_misfit = misfit
             misfit_type = params["misfit_type"]
             misfit_ages = len(obs_ages)
 
@@ -7709,7 +7728,7 @@ def run_model(params):
                 f"{zhe_temps[-1]:.4f},{obs_zhe:.4f},"
                 f"{obs_zhe_stdev:.4f},{zft_ages[-1]:.4f},"
                 f"{zft_temps[-1]:.4f},{obs_zft:.4f},"
-                f"{obs_zft_stdev:.4f},{misfit:.6f},{misfit_type},{misfit_ages}\n"
+                f"{obs_zft_stdev:.4f},{log_misfit:.6f},{misfit_type},{misfit_ages}\n"
             )
 
     # Summary age output compares measured and predicted ages, so it can only be
