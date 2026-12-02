@@ -24,6 +24,7 @@ from tc1d.tc1d import (
     calculate_misfit,
     calculate_num_steps,
     check_run_type,
+    check_starting_depths,
     define_bc_rows,
     disable_output_for_inversions,
     find_lab_depth,
@@ -85,6 +86,7 @@ age calculations are in test_ages.py.
 - create_intrusion
 - apply_intrusion
 * get_particle_temp_and_pressure
+* check_starting_depths
 
 # Density
 - calculate_pressure
@@ -3259,3 +3261,53 @@ class TestAgeSummary:
             else:
                 assert eu == ""
                 assert radius == ""
+
+
+class TestStartingDepths:
+    """Tracked samples must start within the model."""
+
+    SURFACE_TIMES = np.array([5.0, 0.0])
+
+    @pytest.mark.parametrize(
+        "depths, fixed_moho",
+        [
+            ([2000.0, 5000.0], False),
+            # Within 5 cm of the surface counts as being at the surface
+            ([-0.04, 5000.0], False),
+            # Below the base of the model in a fixed-Moho model
+            ([2000.0, 130.0e3], True),
+        ],
+    )
+    def test_valid_depths(self, depths, fixed_moho):
+        check_starting_depths(
+            np.array(depths), self.SURFACE_TIMES, 125.0e3, fixed_moho, 35.0e3
+        )
+
+    def test_above_surface(self):
+        with pytest.raises(
+            ValueError, match="at 5.0 Ma would start 2.50 km above the model surface"
+        ):
+            check_starting_depths(
+                np.array([-2500.0, 5000.0]), self.SURFACE_TIMES, 125.0e3, False, 35.0e3
+            )
+
+    def test_below_base(self):
+        with pytest.raises(
+            ValueError, match="at 0.0 Ma would start at 130.00 km depth, below the base"
+        ):
+            check_starting_depths(
+                np.array([2000.0, 130.0e3]), self.SURFACE_TIMES, 125.0e3, False, 35.0e3
+            )
+
+    @pytest.mark.parametrize(
+        "ero_option1, message",
+        [
+            # Burial instead of exhumation
+            (-0.5, "would start 0.50 km above the model surface"),
+            # More exhumation than the model thickness (125 km)
+            (150.0, "would start at 150.00 km depth, below the base of the model"),
+        ],
+    )
+    def test_forward_model(self, monkeypatch, tmp_path, ero_option1, message):
+        with pytest.raises(ValueError, match=message):
+            run_forward(monkeypatch, tmp_path, ero_option1=ero_option1)

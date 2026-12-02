@@ -4874,6 +4874,56 @@ def get_particle_temp_and_pressure(
     return float(interp_temp(depth)), float(interp_pressure(depth))
 
 
+def check_starting_depths(
+    depths: np.ndarray,
+    surface_times_ma: np.ndarray,
+    max_depth: float,
+    fixed_moho: bool,
+    moho_depth: float,
+) -> None:
+    """Checks that the tracked samples start within the model.
+
+    The starting depths are found by running the erosion model backwards from the
+    time each sample reaches the surface. A sample that would start above the
+    surface or below the base of the model cannot be tracked. However, samples
+    below the base of the model are allowed for fixed-Moho models, as samples
+    below the Moho are assigned the Moho temperature and pressure.
+
+    Parameters
+    ----------
+    depths : numpy.ndarray
+        Starting depths of the tracked samples (m).
+    surface_times_ma : numpy.ndarray
+        Times when the tracked samples reach the surface (Ma).
+    max_depth : float
+        Depth of the base of the model (m).
+    fixed_moho : bool
+        Whether the Moho depth is fixed.
+    moho_depth : float
+        Depth of the Moho (m).
+
+    Raises
+    ------
+    ValueError
+        If a sample starts above the surface or below the base of the model.
+    """
+    for depth, surface_time in zip(depths, surface_times_ma):
+        if depth < -5.0e-2:
+            raise ValueError(
+                f"The sample reaching the surface at {surface_time} Ma would start "
+                f"{-depth / kilo2base(1):.2f} km above the model surface, so it "
+                "cannot be exhumed to the surface. Check the erosion model "
+                "parameters."
+            )
+        if depth > max_depth and not (fixed_moho and moho_depth <= max_depth):
+            raise ValueError(
+                f"The sample reaching the surface at {surface_time} Ma would start "
+                f"{depth / kilo2base(1):.2f} km below the base of the model "
+                f"({max_depth / kilo2base(1):.1f} km). Increase the model thickness "
+                "(length) or reduce the exhumation magnitude."
+            )
+
+
 def calculate_num_steps(total_time: float, dt: float, tol: float = 1.0e-6) -> int:
     """Returns the number of time steps of length dt needed to cover total_time.
 
@@ -5581,6 +5631,11 @@ def run_model(params):
                         # Print starting depths if debugging is on
                         if params["verbose"] >= 2:
                             print(f"Calculated starting depth {i}: {depths[i]} m")
+
+            # Check that the tracked samples start within the model
+            check_starting_depths(
+                depths, surface_times_ma, max_depth, params["fixed_moho"], moho_depth
+            )
 
             # Reset loop variables
             curtime = 0.0
