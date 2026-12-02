@@ -2516,8 +2516,15 @@ def read_age_data_file(file, params):
     """
     # Read in data file and create nested lists of values
     with open(file, "r") as file:
-        # Skip blank lines (e.g., a blank line at the end of the file)
-        data = [line for line in file.read().splitlines() if line.strip()]
+        # Skip blank lines (e.g., a blank line at the end of the file), keeping the
+        # line numbers in the file for warning/error messages
+        lines = file.read().splitlines()
+        data = []
+        line_numbers = []
+        for n, line in enumerate(lines, start=1):
+            if line.strip():
+                data.append(line)
+                line_numbers.append(n)
 
         # Create NumPy arrays for file data
         data_len = len(data) - 1
@@ -2537,7 +2544,10 @@ def read_age_data_file(file, params):
             # Ensure the correct number of items are on each line
             line_items = 7
             if len(data[i]) != line_items:
-                raise ValueError(f"Each line should contain {line_items} values.")
+                raise ValueError(
+                    f"Each line should contain {line_items} values, but age data "
+                    f"file line {line_numbers[i]} contains {len(data[i])}."
+                )
             # Strip whitespace
             data[i] = [line.strip() for line in data[i]]
             # Append measured age data to lists, starting with age type
@@ -2550,9 +2560,10 @@ def read_age_data_file(file, params):
             elif data[i][0].lower() == "zft":
                 age_type[np_index] = "ZFT"
             else:
-                warnings.warn(
-                    f"Unsupported age type ({data[i][0].lower()}) on age data file line {i + 1}.",
-                    stacklevel=2,
+                raise ValueError(
+                    f"Unsupported age type ({data[i][0]}) on age data file line "
+                    f"{line_numbers[i]}. Supported age types are AHe, AFT, ZHe, "
+                    "and ZFT."
                 )
             age[np_index] = float(data[i][1])
             uncertainty[np_index] = float(data[i][2])
@@ -2567,7 +2578,7 @@ def read_age_data_file(file, params):
                     th[np_index] = 0.0
                 else:
                     warnings.warn(
-                        f"No eU value provided for observed {data[i][0]} age on data file line {i + 1}.",
+                        f"No eU value provided for observed {data[i][0]} age on data file line {line_numbers[i]}.",
                         stacklevel=2,
                     )
                     if data[i][0].lower() == "ahe":
@@ -2586,7 +2597,7 @@ def read_age_data_file(file, params):
                     radius[np_index] = float(data[i][4])
                 else:
                     warnings.warn(
-                        f"No grain radius value provided for observed {data[i][0]} age on data file line {i + 1}.",
+                        f"No grain radius value provided for observed {data[i][0]} age on data file line {line_numbers[i]}.",
                         stacklevel=2,
                     )
                     if data[i][0].lower() == "ahe":

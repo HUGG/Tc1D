@@ -36,6 +36,7 @@ from tc1d.tc1d import (
     init_params,
     linear_interpolator,
     prep_model,
+    read_age_data_file,
     run_model,
     save_ttdp_history,
     set_aft_model,
@@ -129,7 +130,7 @@ age calculations are in test_ages.py.
 * get_tt_path
 - save_tt_history
 * save_ttdp_history
-- read_age_data_file (only tested indirectly)
+* read_age_data_file
 - create_output_directory?
 - log_output? (log file contents tested in TestLogFile)
 
@@ -3133,3 +3134,44 @@ class TestSingleParameterInversion:
         )
         run_cli(monkeypatch, tmp_path, config, run_drivers=True)
         assert (tmp_path / "png" / plot_file).exists()
+
+
+class TestAgeDataFile:
+    HEADER = (
+        "Age type, Age (Ma), Standard deviation (Ma), eU concentration (ppm), "
+        "Grain radius (um), Sample ID, Depositional age (Ma)\n"
+    )
+
+    def _write(self, tmp_path, rows):
+        age_file = tmp_path / "ages.csv"
+        age_file.write_text(self.HEADER + rows)
+        return age_file
+
+    def test_unsupported_age_type_raises(self, tmp_path):
+        # Blank lines should not change the line number in the message
+        age_file = self._write(
+            tmp_path, "\nAHe, 9.0, 0.5, 40.0, 60.0, S1,\n\nUPb, 300.0, 5.0, , , S1,\n"
+        )
+        with pytest.raises(
+            ValueError, match=r"Unsupported age type \(UPb\) on age data file line 5"
+        ):
+            read_age_data_file(age_file, init_params())
+
+    def test_wrong_number_of_values_raises(self, tmp_path):
+        age_file = self._write(
+            tmp_path, "AHe, 9.0, 0.5, 40.0, 60.0, S1,\nZHe, 28.0, 1.5, 900.0, 60.0\n"
+        )
+        with pytest.raises(ValueError, match="file line 3 contains 5"):
+            read_age_data_file(age_file, init_params())
+
+    def test_missing_value_warning_line_number(self, tmp_path):
+        age_file = self._write(tmp_path, "\n\nAHe, 9.0, 0.5, , 60.0, S1,\n")
+        with pytest.warns(UserWarning, match="AHe age on data file line 4"):
+            read_age_data_file(age_file, init_params(verbose=0))
+
+    def test_forward_model_fails_for_unsupported_age_type(self, monkeypatch, tmp_path):
+        age_file = self._write(
+            tmp_path, "AHe, 9.0, 0.5, 40.0, 60.0, S1,\nUPb, 300.0, 5.0, , , S1,\n"
+        )
+        with pytest.raises(ValueError, match="Unsupported age type"):
+            run_forward(monkeypatch, tmp_path, obs_age_file=str(age_file))
