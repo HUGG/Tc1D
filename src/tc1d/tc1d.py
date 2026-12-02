@@ -2815,8 +2815,6 @@ def init_params(
     write_ttdp_history=False,
     write_ft_lengths=False,
     save_plots=False,
-    read_temps=False,
-    compare_temps=False,
 ):
     """
     Define the model parameters.
@@ -3043,10 +3041,6 @@ def init_params(
         Write apatite fission track-length distribution to a file.
     save_plots : bool, default=False
         Save plots to a file.
-    read_temps : bool, default=False
-        Read temperatures from a file.
-    compare_temps : bool, default=False
-        Compare model temperatures to those from a file.
 
     Returns
     -------
@@ -3087,8 +3081,6 @@ def init_params(
         # End internal flags
         "mantle_adiabat": mantle_adiabat,
         "solution_type": solution_type,
-        "read_temps": read_temps,
-        "compare_temps": compare_temps,
         "write_temps": write_temps,
         "write_age_output": write_age_output,
         "verbose": verbose,
@@ -6519,7 +6511,6 @@ def run_model(params):
     if params["verbose"] >= 1 and (
         (params["plot_results"] and params["save_plots"])
         or params["write_temps"]
-        or params["read_temps"]
         or (params["past_age_increment"] > 0.0 and params["write_past_ages"])
         or params["write_age_output"]
     ):
@@ -7541,24 +7532,6 @@ def run_model(params):
                 plt.show()
             else:
                 plt.close()
-
-    # Read temperature data from file
-    if params["read_temps"]:
-        load_file = wd / "py" / "output_temps.csv"
-        data = np.genfromtxt(load_file, delimiter=",", skip_header=1)
-        temps = data[:, 1]
-        temp_diff = temps[1:] - temp_new[1:]
-        pct_diff = temp_diff / temps[1:] * 100.0
-        plt.figure(figsize=(12, 6))
-        plt.plot(pct_diff, -x[1:] / 1000, "k-")
-        plt.xlabel("Percent temperature difference")
-        plt.ylabel("Depth (km)")
-        plt.grid()
-        plt.title("Percent difference from explicit FD solution")
-        if params["display_plots"]:
-            plt.show()
-        else:
-            plt.close()
 
     # Write temperature data to file
     if params["write_temps"]:

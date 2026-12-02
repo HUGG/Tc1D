@@ -303,14 +303,7 @@ output:
   save_plots: true              # Save generated figures.
 
 # ==============================================================================
-# 11) Advanced
-# ==============================================================================
-advanced:
-  read_temps: false             # Read a pre-existing temperature history.
-  compare_temps: false          # Compare calculated temperatures with a supplied history.
-
-# ==============================================================================
-# 12) Inversion hyperparameters
+# 11) Inversion hyperparameters
 # ==============================================================================
 inversion:
   neighbourhood_algorithm:

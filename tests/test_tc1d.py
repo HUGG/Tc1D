@@ -3175,3 +3175,43 @@ class TestAgeDataFile:
         )
         with pytest.raises(ValueError, match="Unsupported age type"):
             run_forward(monkeypatch, tmp_path, obs_age_file=str(age_file))
+
+
+class TestRemovedTemperatureOptions:
+    """read_temps and compare_temps are no longer supported, but are accepted in
+    YAML input files for backwards compatibility."""
+
+    @pytest.mark.parametrize("option", ["--read-temps", "--compare-temps"])
+    def test_cli_options_removed(self, monkeypatch, capsys, option):
+        monkeypatch.setattr("sys.argv", ["tc1d-cli", option])
+        with pytest.raises(SystemExit) as exit_info:
+            tc1d_cli.main()
+        assert exit_info.value.code == 2
+        assert f"unrecognized arguments: {option}" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "advanced, warned",
+        [
+            ({"read_temps": False, "compare_temps": False}, []),
+            ({"read_temps": True, "compare_temps": False}, ["read_temps"]),
+            (
+                {"read_temps": True, "compare_temps": True},
+                ["read_temps", "compare_temps"],
+            ),
+        ],
+    )
+    def test_yaml_options_ignored(
+        self, monkeypatch, tmp_path, capsys, advanced, warned
+    ):
+        config = cli_config(
+            "forward", {"ero_type": 1, "ero_option1": 1.0}, advanced=advanced
+        )
+        params = run_cli(monkeypatch, tmp_path, config)
+        assert "read_temps" not in params
+        assert "compare_temps" not in params
+        err = capsys.readouterr().err
+        for key in ["read_temps", "compare_temps"]:
+            if key in warned:
+                assert f"{key}=True in the YAML input file will be ignored" in err
+            else:
+                assert key not in err

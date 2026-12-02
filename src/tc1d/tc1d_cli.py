@@ -160,6 +160,8 @@ YAML_ALLOWED_KEYS = {
         "write_ft_lengths",
         "save_plots",
     },
+    # read_temps and compare_temps are accepted for backwards compatibility, but
+    # are ignored (see _apply_yaml_to_args() function)
     "advanced": {
         "read_temps",
         "compare_temps",
@@ -575,11 +577,18 @@ def _apply_yaml_to_args(args, y: dict) -> None:
                 setattr(args, k, str(out[k]))
 
     # ---- advanced
+    # read_temps and compare_temps are no longer supported, but are still accepted
+    # for backwards compatibility with older input files (their values are ignored).
+    # A warning is only given when one of these options is enabled.
     adv = y.get("advanced", {})
     if isinstance(adv, dict):
         for k in ("read_temps", "compare_temps"):
-            if k in adv:
-                setattr(args, k, _as_bool(adv[k]))
+            if k in adv and _as_bool(adv[k]):
+                _cli_warning(
+                    f"{k}=True in the YAML input file will be ignored, as this option "
+                    "is no longer supported. For model comparisons, temperatures can be "
+                    "written to a file using the option write_temps."
+                )
 
     # ---- inversion hyperparameters
     inv = y.get("inversion", {})
@@ -645,8 +654,6 @@ def _warn_yaml_cli_conflicts(parser, cli_args, default_args, y: dict) -> None:
         ("output", "write_age_output"): "write_age_output",
         ("output", "write_ft_lengths"): "write_ft_lengths",
         ("output", "save_plots"): "save_plots",
-        ("advanced", "read_temps"): "read_temps",
-        ("advanced", "compare_temps"): "compare_temps",
     }
 
     # Add ero_option1..10
@@ -1661,24 +1668,6 @@ def main():
         action="store_true",
         default=False,
     )
-    advanced = parser.add_argument_group(
-        "Advanced options", "Options for advanced users"
-    )
-    advanced.add_argument(
-        "--read-temps",
-        dest="read_temps",
-        help="Read temperatures from a file",
-        action="store_true",
-        default=False,
-    )
-    advanced.add_argument(
-        "--compare-temps",
-        dest="compare_temps",
-        help="Compare model temperatures to those from a file",
-        action="store_true",
-        default=False,
-    )
-
     args = parser.parse_args()
 
     # Parse twice: defaults vs actual CLI, to detect what the user explicitly set.
@@ -1758,8 +1747,6 @@ def main():
         # End internal flags
         "mantle_adiabat": mantle_adiabat,
         "solution_type": args.solution_type,
-        "read_temps": args.read_temps,
-        "compare_temps": args.compare_temps,
         "write_temps": args.write_temps,
         "write_age_output": args.write_age_output,
         "verbose": verbose,
