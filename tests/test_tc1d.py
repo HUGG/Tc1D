@@ -1079,7 +1079,7 @@ class TestCheckRunType:
         [
             # Measured ages given as parameters or in an age data file
             ({"obs_aft": [5.0], "obs_aft_stdev": [0.5]}, None),
-            ({"obs_age_file": "ages.csv"}, None),
+            ({"obs_age_file": SAMPLE_DATA_FILE}, None),
             # No measured ages
             ({}, "requires measured ages"),
             # Ages are not calculated
@@ -1104,6 +1104,20 @@ class TestCheckRunType:
             run_type, {"ero_type": 1, "ero_option1": [1.0, 5.0]}, observations={}
         )
         with pytest.raises(ValueError, match="requires measured ages"):
+            run_cli(monkeypatch, tmp_path, config)
+
+    @pytest.mark.parametrize("run_type", ["na", "mcmc"])
+    def test_cli_inversion_age_file_checked(self, monkeypatch, tmp_path, run_type):
+        """Problems with the age data file should be found before the inversion
+        starts (the inversion drivers are not run here)."""
+        age_file = tmp_path / "ages.csv"
+        age_file.write_text(TestAgeDataFile.HEADER)
+        config = cli_config(
+            run_type,
+            {"ero_type": 1, "ero_option1": [1.0, 5.0]},
+            observations={"obs_age_file": str(age_file)},
+        )
+        with pytest.raises(ValueError, match="No measured ages found"):
             run_cli(monkeypatch, tmp_path, config)
 
     def test_prep_model_function_call(self, monkeypatch, tmp_path):
@@ -3291,6 +3305,17 @@ class TestAgeDataFile:
         age_file = self._write(tmp_path, "\n\nAHe, 9.0, 0.5, , 60.0, S1,\n")
         with pytest.warns(UserWarning, match="AHe age on data file line 4"):
             read_age_data_file(age_file, init_params(verbose=0))
+
+    @pytest.mark.parametrize(
+        "contents",
+        ["", HEADER, HEADER + "\n  \n"],
+        ids=["empty file", "header only", "header and blank lines"],
+    )
+    def test_no_ages_raises(self, tmp_path, contents):
+        age_file = tmp_path / "ages.csv"
+        age_file.write_text(contents)
+        with pytest.raises(ValueError, match="No measured ages found"):
+            read_age_data_file(age_file, init_params())
 
     def test_forward_model_fails_for_unsupported_age_type(self, monkeypatch, tmp_path):
         age_file = self._write(

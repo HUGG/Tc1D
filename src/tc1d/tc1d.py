@@ -2515,16 +2515,23 @@ def read_age_data_file(file, params):
         A list containing the depositional age data.
     """
     # Read in data file and create nested lists of values
-    with open(file, "r") as file:
+    with open(file, "r") as f:
         # Skip blank lines (e.g., a blank line at the end of the file), keeping the
         # line numbers in the file for warning/error messages
-        lines = file.read().splitlines()
+        lines = f.read().splitlines()
         data = []
         line_numbers = []
         for n, line in enumerate(lines, start=1):
             if line.strip():
                 data.append(line)
                 line_numbers.append(n)
+
+        # The first line is the header, followed by one line for each age
+        if len(data) < 2:
+            raise ValueError(
+                f"No measured ages found in age data file '{file}'. The file should "
+                "contain a header line followed by one line for each age."
+            )
 
         # Create NumPy arrays for file data
         data_len = len(data) - 1
@@ -3198,7 +3205,7 @@ def check_run_type(params: dict, batch_params: dict) -> None:
     - batch: at least one parameter must have more than one value
     - na/mcmc: at least one parameter range must be given to invert, each range
       must have two values (minimum and maximum), and ages must be calculated and
-      measured ages provided
+      at least one measured age must be provided.
 
     Parameters
     ----------
@@ -3210,7 +3217,10 @@ def check_run_type(params: dict, batch_params: dict) -> None:
     Raises
     ------
     ValueError
-        If the run type is not valid or does not match the parameter values.
+        If the run type is not valid or does not match the parameter values, or
+        if the age data file contents cannot be read for an inversion.
+    FileNotFoundError
+        If the age data file for an inversion does not exist.
     """
     run_type = params["run_type"].lower()
     run_types = ["forward", "batch", "na", "mcmc"]
@@ -3275,6 +3285,14 @@ def check_run_type(params: dict, batch_params: dict) -> None:
                 "Provide an age data file (obs_age_file) or measured ages and their "
                 "standard deviations (e.g., obs_ahe and obs_ahe_stdev)."
             )
+
+        # Read the age data file once to find any problems with it (e.g., no ages)
+        # before the inversion starts, rather than having every model fail.
+        # Warnings and screen output are given when the models are run.
+        if len(params["obs_age_file"]) > 0:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                read_age_data_file(params["obs_age_file"], {**params, "verbose": -1})
 
 
 def set_run_flags(params: dict) -> None:
