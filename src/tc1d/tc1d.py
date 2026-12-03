@@ -3414,6 +3414,9 @@ def prep_model(params):
     # Select the AFT age model (Ketcham or MadTrax)
     set_aft_model(params)
 
+    # Check the measured ages before running any models
+    check_measured_ages(params)
+
     # Create needed output directories
     if (
         params["log_output"]
@@ -4819,6 +4822,62 @@ def check_starting_depths(
             )
 
 
+def check_measured_ages(params: dict) -> None:
+    """Checks that each measured age given as a parameter has a corresponding standard
+    deviation.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+
+    Raises
+    ------
+    ValueError
+        If the numbers of measured ages and standard deviations differ for any
+        age type.
+    """
+    for age_type in ["ahe", "aft", "zhe", "zft"]:
+        n_ages = len(params[f"obs_{age_type}"])
+        n_stdevs = len(params[f"obs_{age_type}_stdev"])
+        if n_ages != n_stdevs:
+            raise ValueError(
+                "Each measured age needs a standard deviation, but "
+                f"obs_{age_type} has {n_ages} value(s) and obs_{age_type}_stdev "
+                f"has {n_stdevs}."
+            )
+
+
+def check_erosion_start_time(params: dict) -> None:
+    """Checks that erosion starts before the end of the model.
+
+    For the erosion models with an erosion start time (ero_type 3 uses ero_option3,
+    ero_types 4 and 5 use ero_option4), erosion must start before the end of the
+    model. Otherwise, no erosion would occur.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+
+    Raises
+    ------
+    ValueError
+        If the erosion start time is not before the end of the model.
+    """
+    ero_type = params["ero_type"]
+    if isinstance(ero_type, (list, tuple)):
+        ero_type = ero_type[0]
+    start_options = {3: "ero_option3", 4: "ero_option4", 5: "ero_option4"}
+    option = start_options.get(int(ero_type))
+    if option is not None and params[option] >= params["t_total"]:
+        raise ValueError(
+            f"Erosion for ero_type {ero_type} must start before the end of "
+            f"the model, but the erosion start time ({option} = {params[option]} Myr) "
+            f"is not less than the model duration (time = {params['t_total']} Myr)."
+        )
+
+
 def calculate_num_steps(total_time: float, dt: float, tol: float = 1.0e-6) -> int:
     """Returns the number of time steps of length dt needed to cover total_time.
 
@@ -4840,6 +4899,10 @@ def run_model(params):
 
     # Define working directory
     wd = Path.cwd()
+
+    # Check the model inputs
+    check_measured_ages(params)
+    check_erosion_start_time(params)
 
     # Output files for individual models are not written for inversions in prep_model()
     # (see disable_output_for_inversions())
@@ -5591,7 +5654,9 @@ def run_model(params):
                     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 8))
                 else:
                     fig, ax1 = plt.subplots(1, 1, figsize=(6, 8))
-                if t_plots.max() < t_total - 1.0:
+                # There are no plot times if a single plot time increment (t_plots)
+                # is greater than the model duration
+                if len(t_plots) == 0 or t_plots.max() < t_total - 1.0:
                     # Add an extra color for the final temperature if it is not in the
                     # list of times for plotting
                     colors = plt.cm.viridis_r(np.linspace(0, 1, len(t_plots) + 1))
@@ -6468,8 +6533,18 @@ def run_model(params):
         print("--- Writing output file(s) ---")
         print("")
 
-    # Write past ages to file if requested
-    if (params["past_age_increment"] > 0.0) and (params["write_past_ages"]):
+    # Write past ages to file if requested (and ages have been calculated)
+    write_past_ages = (params["past_age_increment"] > 0.0) and params["write_past_ages"]
+    if write_past_ages and not params["calc_ages"]:
+        warnings.warn(
+            "Past age output requested, but ages have not been calculated "
+            "(calc_ages is False). The past ages file (past_ages.csv) will not be "
+            "written.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        write_past_ages = False
+    if write_past_ages:
         past_ages_out = np.zeros([len(surface_times_ma), 5])
         past_ages_out[:, 0] = surface_times_ma
         past_ages_out[:, 1] = corr_ahe_ages + surface_times_ma

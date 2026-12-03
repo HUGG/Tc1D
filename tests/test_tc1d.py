@@ -23,6 +23,8 @@ from tc1d.tc1d import (
     calculate_ages_and_tcs,
     calculate_misfit,
     calculate_num_steps,
+    check_erosion_start_time,
+    check_measured_ages,
     check_run_type,
     check_starting_depths,
     define_bc_rows,
@@ -3458,3 +3460,90 @@ class TestStartingDepths:
     def test_forward_model(self, monkeypatch, tmp_path, ero_option1, message):
         with pytest.raises(ValueError, match=message):
             run_forward(monkeypatch, tmp_path, ero_option1=ero_option1)
+
+
+class TestInputChecks:
+    """Input combinations that previously crashed or gave misleading results."""
+
+    @pytest.mark.parametrize("age_type", ["ahe", "aft", "zhe", "zft"])
+    def test_measured_ages_without_stdev(self, age_type):
+        params = init_params(
+            **{f"obs_{age_type}": [5.0, 6.0], f"obs_{age_type}_stdev": [0.5]}
+        )
+        with pytest.raises(
+            ValueError,
+            match=rf"obs_{age_type} has 2 value\(s\) and obs_{age_type}_stdev has 1",
+        ):
+            check_measured_ages(params)
+
+    @pytest.mark.parametrize("run_type", ["batch", "na"])
+    def test_measured_ages_checked_before_models_run(
+        self, monkeypatch, tmp_path, run_type
+    ):
+        # The models (and inversion drivers) are not run here
+        config = cli_config(
+            run_type,
+            {"ero_type": 1, "ero_option1": [1.0, 5.0]},
+            observations={"obs_ahe": [5.0, 6.0], "obs_ahe_stdev": [0.5]},
+        )
+        with pytest.raises(ValueError, match="obs_ahe has 2 value"):
+            run_cli(monkeypatch, tmp_path, config)
+
+    @pytest.mark.parametrize(
+        "ero_type, start_option",
+        [(3, "ero_option3"), (4, "ero_option4"), (5, "ero_option4")],
+    )
+    @pytest.mark.parametrize(
+        "start_time, valid", [(0.5, True), (1.0, False), (2.0, False)]
+    )
+    def test_erosion_start_time(self, ero_type, start_option, start_time, valid):
+        params = init_params(time=1.0, ero_type=ero_type, **{start_option: start_time})
+        if valid:
+            check_erosion_start_time(params)
+        else:
+            with pytest.raises(ValueError, match="must start before the end of the"):
+                check_erosion_start_time(params)
+
+    def test_batch_continues_after_late_erosion_start(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        # Erosion starts at the end of the model (1 Myr) in the second model only
+        run_forward(
+            monkeypatch,
+            tmp_path,
+            run_type="batch",
+            ero_type=4,
+            ero_option1=1.0,
+            ero_option2=1.0,
+            ero_option4=[0.5, 1.0],
+            calc_ages=False,
+            verbose=1,
+        )
+        output = capsys.readouterr().out
+        assert "Model 2/2 (ero_option4=1.0): FAILED (Erosion for ero_type 4" in output
+        assert "1 succeeded,    1 failed" in output
+
+    @pytest.mark.parametrize("t_plots", [[5.0], [2.0, 3.0]])
+    def test_plot_times_after_model_end(self, monkeypatch, tmp_path, t_plots):
+        # No temperature profiles are plotted between the start and end of the model
+        run_forward(
+            monkeypatch,
+            tmp_path,
+            t_plots=t_plots,
+            calc_ages=False,
+            plot_results=True,
+            save_plots=True,
+            display_plots=False,
+        )
+        assert (tmp_path / "png" / "temperature_history.png").exists()
+
+    def test_past_ages_without_ages(self, monkeypatch, tmp_path):
+        with pytest.warns(RuntimeWarning, match="past ages file .* will not be"):
+            run_forward(
+                monkeypatch,
+                tmp_path,
+                calc_ages=False,
+                past_age_increment=0.5,
+                write_past_ages=True,
+            )
+        assert not (tmp_path / "csv" / "past_ages.csv").exists()
