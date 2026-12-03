@@ -27,6 +27,7 @@ from tc1d.tc1d import (
     check_starting_depths,
     define_bc_rows,
     disable_output_for_inversions,
+    exceeds_ero_type2_limits,
     find_lab_depth,
     format_lab_depth,
     get_file_suffix,
@@ -3021,7 +3022,34 @@ class TestExplicitStability:
 class TestInversionLimits:
     """Limits on the total exhumation and burial in NA and MCMC inversions only
     apply to the step-function erosion model (ero_type 2), where ero_option1, 3,
-    5, 7 and 9 are thicknesses."""
+    5, 7 and 9 are thicknesses. Models that exceed the limits are rejected."""
+
+    @pytest.mark.parametrize(
+        "values, fixed, exceeded",
+        [
+            # Total exhumation of 35 km (the limit)
+            ({"ero_option1": 10.0, "ero_option3": 25.0}, {}, False),
+            # Total exhumation over 35 km
+            ({"ero_option1": 10.0, "ero_option3": 26.0}, {}, True),
+            # Burial (10 km) offset by exhumation: 45 km of exhumation is allowed
+            ({"ero_option1": -10.0, "ero_option3": 45.0}, {}, False),
+            # Total burial over 15 km
+            ({"ero_option1": 10.0, "ero_option3": -26.0}, {}, True),
+            # Total exhumation over 35 km after the first interval, even though the
+            # final total exhumation (30 km) is within the limit
+            ({"ero_option1": 40.0, "ero_option3": -10.0}, {}, True),
+            # Sample ends above the surface
+            ({"ero_option1": -5.0, "ero_option3": 2.0}, {}, True),
+            # Thicknesses that are not inverted are included in the totals
+            ({"ero_option3": 20.0}, {"ero_option1": 10.0}, False),
+            ({"ero_option3": 20.0}, {"ero_option1": 10.0, "ero_option7": 10.0}, True),
+            # Parameters that are not thicknesses are not included
+            ({"ero_option2": 50.0, "ero_option3": 20.0}, {}, False),
+        ],
+    )
+    def test_exceeds_ero_type2_limits(self, values, fixed, exceeded):
+        params = init_params(ero_type=2, **fixed)
+        assert exceeds_ero_type2_limits(values, params, 35.0, 15.0) is exceeded
 
     @pytest.mark.parametrize(
         "ero_type, fixed, names, bounds, x, expected",
@@ -3055,6 +3083,16 @@ class TestInversionLimits:
                 ["ero_option1", "ero_option3"],
                 [(-10.0, 10.0), (-10.0, 10.0)],
                 [-5.0, 2.0],
+                -np.inf,
+            ),
+            # ero_type 2: total exhumation over 35 km after the first interval is
+            # rejected
+            (
+                2,
+                {},
+                ["ero_option1", "ero_option3"],
+                [(0.0, 50.0), (-20.0, 20.0)],
+                [40.0, -10.0],
                 -np.inf,
             ),
         ],
@@ -3137,27 +3175,46 @@ class TestInversionLimits:
         )
         np.testing.assert_allclose(used, samples)
 
-    def test_na_ero_type2_limited(self, monkeypatch, tmp_path):
-        """The thickness of the second interval (ero_option3) for ero_type 2 should
-        be limited so that the total exhumation is at most 35 km."""
+    @pytest.mark.parametrize(
+        "ero_option1, keys, samples, rejected",
+        [
+            # Thicknesses of the first (ero_option1) and second (ero_option3)
+            # intervals are inverted
+            (
+                [10.0, 30.0],
+                ["ero_option1", "ero_option3"],
+                [[20.0, 10.0], [15.0, 25.0], [25.0, 5.0], [30.0, 10.0]],
+                [False, True, False, True],
+            ),
+            # Thickness of the first interval (ero_option1) is fixed at 20 km
+            (20.0, ["ero_option3"], [[10.0], [25.0], [5.0]], [False, True, False]),
+        ],
+        ids=["ero_option1 inverted", "ero_option1 fixed"],
+    )
+    def test_na_ero_type2_rejected(
+        self, monkeypatch, tmp_path, ero_option1, keys, samples, rejected
+    ):
+        """Models for ero_type 2 with a total exhumation over 35 km should be
+        rejected without running the forward model. The sampled values should not
+        be changed, and rejected models should have a large misfit in the NA
+        results."""
         erosion_model = {
             "ero_type": 2,
-            "ero_option1": [10.0, 30.0],
+            "ero_option1": ero_option1,
             "ero_option2": 5.0,
             "ero_option3": [0.0, 30.0],
         }
-        # Thicknesses of the first (ero_option1) and second (ero_option3) intervals
-        samples = [[20.0, 10.0], [15.0, 25.0], [25.0, 5.0], [30.0, 10.0]]
-        used = self._na_values(
-            monkeypatch,
-            tmp_path,
-            erosion_model,
-            samples,
-            ["ero_option1", "ero_option3"],
+        used = self._na_values(monkeypatch, tmp_path, erosion_model, samples, keys)
+        # The forward model is only run for the models that are not rejected
+        accepted = [s for s, r in zip(samples, rejected) if not r]
+        np.testing.assert_allclose(used, accepted)
+        results = np.loadtxt(
+            tmp_path / "csv" / "na_searcher_results.csv", delimiter=",", skiprows=1
         )
-        # ero_option3 is limited to 35 km - ero_option1
-        expected = [[20.0, 10.0], [15.0, 20.0], [25.0, 5.0], [30.0, 5.0]]
-        np.testing.assert_allclose(used, expected)
+        np.testing.assert_allclose(results[:, :-1], samples)
+        np.testing.assert_allclose(
+            results[:, -1], [1.0e10 if r else 1.0 for r in rejected]
+        )
 
 
 class TestSingleParameterInversion:

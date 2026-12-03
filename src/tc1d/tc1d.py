@@ -3718,6 +3718,48 @@ def batch_run(params, batch_params):
         print(f"Batch run completed: {success} succeeded, {failed} failed")
 
 
+def exceeds_ero_type2_limits(
+    values: dict, params: dict, max_exhumation: float, max_burial: float
+) -> bool:
+    """Checks whether a model exceeds the exhumation or burial limits for ero_type 2.
+
+    In the step-function erosion model (ero_type 2), ero_option1, 3, 5, 7 and 9
+    are the thicknesses (km) eroded in each interval with negative values for
+    burial. The total exhumation (or burial) is the cumulative sum of the
+    thicknesses from the start of the model, so burial can be offset by
+    exhumation (and vice versa). The limits are exceeded if the total exhumation
+    is greater than max_exhumation or the total burial after is greater than
+    max_burial after any interval. In addition, the limit is exceeded if the
+    sample would end above the surface (negative total exhumation at the end of
+    the model). Models that exceed the limits are rejected in NA and MCMC inversions.
+
+    Parameters
+    ----------
+    values : dict
+        Values of the inverted parameters. Thicknesses that are not inverted are
+        taken from params.
+    params : dict
+        Dictionary of model parameter values.
+    max_exhumation : float
+        Maximum total exhumation (km).
+    max_burial : float
+        Maximum total burial (km).
+
+    Returns
+    -------
+    bool
+        True if the model exceeds the limits, False otherwise.
+    """
+    total = 0.0
+    for key in [f"ero_option{i}" for i in (1, 3, 5, 7, 9)]:
+        total += values.get(key, params[key])
+        # Return True if limits are exceeded
+        if total > max_exhumation or total < -max_burial:
+            return True
+    # Return True if sample ends above the surface, False otherwise
+    return total < 0.0
+
+
 def batch_run_na(params, batch_params):
     """Runs TC1D in inverse mode with the Neighbourhood Algorithm"""
     # Define working directory path
@@ -3801,69 +3843,25 @@ def batch_run_na(params, batch_params):
             # Optional: keep for debug
             # params["ero_stages_current_template"] = new_template
 
-        # Limit total exhumation and burial (ero_type 2 only)
-        if ero_type2:
-            # BG: Get erosion parameters with default fallback from global params
-            ero1 = filtered_params.get("ero_option1", params.get("ero_option1", 0.0))
-            ero3_final = filtered_params.get(
-                "ero_option3", params.get("ero_option3", 0.0)
-            )
-            ero5_final = filtered_params.get(
-                "ero_option5", params.get("ero_option5", 0.0)
-            )
-            ero7_final = filtered_params.get(
-                "ero_option7", params.get("ero_option7", 0.0)
-            )
-            ero9_final = filtered_params.get(
-                "ero_option9", params.get("ero_option9", 0.0)
-            )
-
-            # BG: Apply constraint to ero_option3 if it is part of the inverted parameters
-            # Ero option 3
-            if "ero_option3" in filtered_params:
-                upper_bound = max_exhumation - ero1  # cannot exhume >35 km
-                lower_bound = -max_burial - ero1  # cannot bury >15 km
-                ero3_final = max(lower_bound, min(ero3_final, upper_bound))
-                filtered_params["ero_option3"] = ero3_final
-
-            # Ero option 5
-            if "ero_option5" in filtered_params:
-                upper_bound = max_exhumation - (ero1 + ero3_final)
-                lower_bound = -max_burial - (ero1 + ero3_final)
-                ero5_final = max(lower_bound, min(ero5_final, upper_bound))
-                filtered_params["ero_option5"] = ero5_final
-
-            # Ero option 7
-            if "ero_option7" in filtered_params:
-                upper_bound = max_exhumation - (ero1 + ero3_final + ero5_final)
-                lower_bound = -max_burial - (ero1 + ero3_final + ero5_final)
-                ero7_final = max(lower_bound, min(ero7_final, upper_bound))
-                filtered_params["ero_option7"] = ero7_final
-
-            # Ero option 9
-            if "ero_option9" in filtered_params:
-                upper_bound = max_exhumation - (
-                    ero1 + ero3_final + ero5_final + ero7_final
-                )
-                lower_bound = -max_burial - (
-                    ero1 + ero3_final + ero5_final + ero7_final
-                )
-                ero9_final = max(lower_bound, min(ero9_final, upper_bound))
-                filtered_params["ero_option9"] = ero9_final
-
         # Add bounds to parameters
         params.update(filtered_params)
         values_text = ", ".join(
             f"{k}={float(v):.4g}" for k, v in filtered_params.items()
         )
 
-        # BG: Cumulative constraint to prevent elevation above the surface
-        # (ero_type 2 only)
-        if ero_type2 and (ero1 + ero3_final + ero5_final + ero7_final + ero9_final < 0):
+        # Reject models that exceed the total exhumation or burial limits for
+        # ero_type 2 only. A large misfit is used rather than infinity, as the
+        # best model is the one with the minimum misfit and the NA appraiser uses
+        # -misfit as the log posterior probability density.
+        if ero_type2 and exceeds_ero_type2_limits(
+            filtered_params, params, max_exhumation, max_burial
+        ):
             vprint(
-                params, 2, f"{values_text} -> rejected (sample would be above surface)"
+                params,
+                2,
+                f"{values_text} -> rejected (exceeds total exhumation or burial limits)",
             )
-            return 1e10  # Or some large misfit to reject the model
+            return 1e10
 
         # Run the forward model silently using a copy of the parameters
         # Reject models that fail (like done for batch runs and MCMC)
@@ -3966,58 +3964,6 @@ def batch_run_na(params, batch_params):
     # Run the direct search phase
     searcher.run()  # results stored in searcher.samples and searcher.objectives
 
-    # BG: Apply constraints after search using parameter names to avoid index errors
-    # (ero_type 2 only)
-    if ero_type2:
-        for i in searcher.samples:
-            param_dict = dict(zip(filtered_params.keys(), i))
-
-            ero1 = param_dict.get("ero_option1", 0.0)
-            ero3 = param_dict.get("ero_option3", 0.0)
-            ero5 = param_dict.get("ero_option5", 0.0)
-            ero7 = param_dict.get("ero_option7", 0.0)
-            ero9 = param_dict.get("ero_option9", 0.0)
-
-            if "ero_option3" in param_dict:
-                upper = max_exhumation - ero1
-                lower = -max_burial - ero1
-                param_dict["ero_option3"] = max(lower, min(ero3, upper))
-
-            if "ero_option5" in param_dict:
-                upper = max_exhumation - (ero1 + param_dict.get("ero_option3", 0.0))
-                lower = -max_burial - (ero1 + param_dict.get("ero_option3", 0.0))
-                param_dict["ero_option5"] = max(lower, min(ero5, upper))
-
-            if "ero_option7" in param_dict:
-                upper = max_exhumation - (
-                    ero1
-                    + param_dict.get("ero_option3", 0.0)
-                    + param_dict.get("ero_option5", 0.0)
-                )
-                lower = -max_burial - (
-                    ero1
-                    + param_dict.get("ero_option3", 0.0)
-                    + param_dict.get("ero_option5", 0.0)
-                )
-                param_dict["ero_option7"] = max(lower, min(ero7, upper))
-
-            if "ero_option9" in param_dict:
-                upper = max_exhumation - (
-                    ero1
-                    + param_dict.get("ero_option3", 0.0)
-                    + param_dict.get("ero_option5", 0.0)
-                    + param_dict.get("ero_option7", 0.0)
-                )
-                lower = -max_burial - (
-                    ero1
-                    + param_dict.get("ero_option3", 0.0)
-                    + param_dict.get("ero_option5", 0.0)
-                    + param_dict.get("ero_option7", 0.0)
-                )
-                param_dict["ero_option9"] = max(lower, min(ero9, upper))
-
-            i[:] = [param_dict[k] for k in filtered_params.keys()]
-
     # BG: Read NA appraiser settings from params (BG)
     na_n_resample = int(params["na_n_resample"])  # BG: total new samples
     na_n_walkers = int(params["na_n_walkers"])  # BG: parallel walkers
@@ -4082,58 +4028,6 @@ def batch_run_na(params, batch_params):
         params["ero_stages"] = read_ero_stages_from_yaml(new_template_best)
         params["ero_total_stage_sec"] = sum(st["dt_sec"] for st in params["ero_stages"])
 
-    # Limit total exhumation and burial (ero_type 2 only)
-    if ero_type2:
-        ero1 = best_dict.get("ero_option1", 0.0)
-        # FIXME: Delete line below???
-        ero3 = best_dict.get("ero_option3", 0.0)
-
-        # BG: Apply constraints only to parameters being inverted
-        ero3 = best_dict.get("ero_option3", 0.0)
-        ero5 = best_dict.get("ero_option5", 0.0)
-        ero7 = best_dict.get("ero_option7", 0.0)
-        ero9 = best_dict.get("ero_option9", 0.0)
-
-        if "ero_option3" in best_dict:
-            upper = max_exhumation - ero1
-            lower = -max_burial - ero1
-            best_dict["ero_option3"] = max(lower, min(ero3, upper))
-
-        if "ero_option5" in best_dict:
-            upper = max_exhumation - (ero1 + best_dict.get("ero_option3", 0.0))
-            lower = -max_burial - (ero1 + best_dict.get("ero_option3", 0.0))
-            best_dict["ero_option5"] = max(lower, min(ero5, upper))
-
-        if "ero_option7" in best_dict:
-            upper = max_exhumation - (
-                ero1
-                + best_dict.get("ero_option3", 0.0)
-                + best_dict.get("ero_option5", 0.0)
-            )
-            lower = -max_burial - (
-                ero1
-                + best_dict.get("ero_option3", 0.0)
-                + best_dict.get("ero_option5", 0.0)
-            )
-            best_dict["ero_option7"] = max(lower, min(ero7, upper))
-
-        if "ero_option9" in best_dict:
-            upper = max_exhumation - (
-                ero1
-                + best_dict.get("ero_option3", 0.0)
-                + best_dict.get("ero_option5", 0.0)
-                + best_dict.get("ero_option7", 0.0)
-            )
-            lower = -max_burial - (
-                ero1
-                + best_dict.get("ero_option3", 0.0)
-                + best_dict.get("ero_option5", 0.0)
-                + best_dict.get("ero_option7", 0.0)
-            )
-            best_dict["ero_option9"] = max(lower, min(ero9, upper))
-
-    # BG: Rebuild best list in correct parameter order
-    best[:] = [best_dict[k] for k in filtered_params.keys()]
     best_text = ", ".join(f"{k}={float(v):.4g}" for k, v in best_dict.items())
     vprint(params, 0, f"\nBest parameters: {best_text}")
     vprint(params, 0, f"Best misfit: {float(np.min(searcher.objectives)):.4f}")
@@ -4426,43 +4320,10 @@ def log_prior(x):
         return 0.0
 
     param_dict = dict(zip(global_param_names, x))
-    ero1 = param_dict.get("ero_option1", global_params.get("ero_option1", 0.0))
-    ero3 = param_dict.get("ero_option3", global_params.get("ero_option3", 0.0))
-    ero5 = param_dict.get("ero_option5", global_params.get("ero_option5", 0.0))
-    ero7 = param_dict.get("ero_option7", global_params.get("ero_option7", 0.0))
-    ero9 = param_dict.get("ero_option9", global_params.get("ero_option9", 0.0))
-
-    # Interval 3
-    if "ero_option3" in param_dict:
-        upper = global_max_exhumation - ero1
-        lower = -global_max_burial - ero1
-        if not (lower <= ero3 <= upper):
-            return -np.inf
-
-    # Interval 5
-    if "ero_option5" in param_dict:
-        upper = global_max_exhumation - (ero1 + ero3)
-        lower = -global_max_burial - (ero1 + ero3)
-        if not (lower <= ero5 <= upper):
-            return -np.inf
-
-    # Interval 7
-    if "ero_option7" in param_dict:
-        upper = global_max_exhumation - (ero1 + ero3 + ero5)
-        lower = -global_max_burial - (ero1 + ero3 + ero5)
-        if not (lower <= ero7 <= upper):
-            return -np.inf
-
-    # Interval 9
-    if "ero_option9" in param_dict:
-        upper = global_max_exhumation - (ero1 + ero3 + ero5 + ero7)
-        lower = -global_max_burial - (ero1 + ero3 + ero5 + ero7)
-        if not (lower <= ero9 <= upper):
-            return -np.inf
-
-    # Total thickness must remain >= 0 km (cannot end above surface)
-    cumulative = ero1 + ero3 + ero5 + ero7 + ero9
-    if cumulative < 0.0:
+    exceeds_ero_depo_limit = exceeds_ero_type2_limits(
+        param_dict, global_params, global_max_exhumation, global_max_burial
+    )
+    if exceeds_ero_depo_limit:
         return -np.inf
 
     return 0.0
