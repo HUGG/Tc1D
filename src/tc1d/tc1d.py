@@ -3399,6 +3399,10 @@ def echo_model_inputs(params: dict) -> None:
 def prep_model(params):
     """Prepares models to be run as single models or in batch mode.
 
+    The models are run using a copy of params, so the parameter values passed to
+    prep_model() are not changed and can be used again (e.g., to rerun a batch
+    run).
+
     Parameters
     ----------
     params : dict
@@ -3408,6 +3412,11 @@ def prep_model(params):
     -------
     None
     """
+    # Make a copy of the parameters in the local namespace, as the values are
+    # changed when preparing and running the models (e.g., the values for each
+    # model in a batch run)
+    params = copy.deepcopy(params)
+
     # Define working directory path
     wd = Path.cwd()
 

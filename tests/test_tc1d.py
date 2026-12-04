@@ -1450,8 +1450,11 @@ class TestCrashFixes:
         )
 
     def test_single_value_lists(self, monkeypatch, tmp_path):
-        params = run_forward(monkeypatch, tmp_path, ero_option1=[2.0])
-        assert params["ero_option1"] == 2.0
+        params = run_forward(monkeypatch, tmp_path, ero_option1=[2.0], log_output=True)
+        # The parameters passed to prep_model() are not changed
+        assert params["ero_option1"] == [2.0]
+        header, data = TestLogFile._read_log(tmp_path / "csv" / "tc1d_run_log.csv")
+        assert float(dict(zip(header, data[0]))["Total exhumation (km)"]) == 2.0
 
     def test_tuples_for_batch_runs(self, monkeypatch, tmp_path):
         run_forward(monkeypatch, tmp_path, run_type="batch", ero_option1=(1.0, 2.0))
@@ -1461,7 +1464,7 @@ class TestCrashFixes:
     @pytest.mark.parametrize("run_type", ["forward", "batch"])
     def test_log_output_without_ages(self, monkeypatch, tmp_path, run_type):
         ero_option2 = [0.0, 1.0] if run_type == "batch" else 0.0
-        params = run_forward(
+        run_forward(
             monkeypatch,
             tmp_path,
             run_type=run_type,
@@ -1469,7 +1472,8 @@ class TestCrashFixes:
             calc_ages=False,
             log_output=True,
         )
-        log = (tmp_path / "csv" / params["log_file"]).read_text().splitlines()
+        log_file = "tc1d_batch_log.csv" if run_type == "batch" else "tc1d_run_log.csv"
+        log = (tmp_path / "csv" / log_file).read_text().splitlines()
         # Header plus one row per model, with -9999.0 for the age values
         assert len(log) == (3 if run_type == "batch" else 2)
         assert "-9999.0000" in log[1]
@@ -1601,14 +1605,14 @@ class TestLogFile:
         return header, data
 
     def test_forward_log(self, monkeypatch, tmp_path):
-        params = run_forward(
+        run_forward(
             monkeypatch,
             tmp_path,
             temp_surf=5.0,
             log_output=True,
             model_id="RUN1",
         )
-        header, data = self._read_log(tmp_path / "csv" / params["log_file"])
+        header, data = self._read_log(tmp_path / "csv" / "tc1d_run_log.csv")
         values = dict(zip(header, data[0]))
         assert values["Model ID"] == "RUN1"
         assert values["Node points"] == "21"
@@ -1733,10 +1737,8 @@ class TestLogFile:
             "Grain radius (um), Sample ID, Depositional age (Ma)\n"
             + "".join(ages[age_type] for age_type in age_types)
         )
-        params = run_forward(
-            monkeypatch, tmp_path, obs_age_file=str(age_file), log_output=True
-        )
-        header, data = self._read_log(tmp_path / "csv" / params["log_file"])
+        run_forward(monkeypatch, tmp_path, obs_age_file=str(age_file), log_output=True)
+        header, data = self._read_log(tmp_path / "csv" / "tc1d_run_log.csv")
         values = dict(zip(header, data[0]))
         if "AHe" in age_types:
             assert float(values["Measured apatite (U-Th)/He age (Ma)"]) == 9.0
@@ -3547,3 +3549,44 @@ class TestInputChecks:
                 write_past_ages=True,
             )
         assert not (tmp_path / "csv" / "past_ages.csv").exists()
+
+
+class TestPrepModel:
+    """prep_model() runs the models using a copy of the parameters."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            # Single-value list and an AFT model setting changed by set_aft_model()
+            {"ero_option1": [2.0], "madtrax_aft": True, "log_output": True},
+            # Batch run, where the values for each model are set in turn
+            {"run_type": "batch", "ero_option1": [1.0, 2.0]},
+        ],
+        ids=["forward", "batch"],
+    )
+    def test_params_not_changed(self, monkeypatch, tmp_path, kwargs):
+        import copy
+
+        monkeypatch.chdir(tmp_path)
+        params = init_params(
+            time=1.0, dt=20000.0, nx=21, plot_results=False, verbose=0, **kwargs
+        )
+        original = copy.deepcopy(params)
+        prep_model(params)
+        assert params == original
+
+    def test_batch_run_twice(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        params = init_params(
+            time=1.0,
+            dt=20000.0,
+            nx=21,
+            plot_results=False,
+            verbose=0,
+            run_type="batch",
+            ero_option1=[1.0, 2.0],
+        )
+        prep_model(params)
+        prep_model(params)
+        _, data = TestLogFile._read_log(tmp_path / "csv" / "tc1d_batch_log.csv")
+        assert [row[0] for row in data] == ["M0001", "M0002", "M0003", "M0004"]
