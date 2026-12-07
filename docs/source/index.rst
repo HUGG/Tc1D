@@ -1,7 +1,7 @@
 T\ :sub:`c`\ 1D documentation
 =============================
 
-.. figure:: gif/tc1d-0.8.0.gif
+.. figure:: gif/tc1d-demo.gif
    :width: 720
    :alt: TC1D running in a terminal window
 
