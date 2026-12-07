@@ -1,12 +1,14 @@
-# VHS tape for the Tc1D command-line demo GIF (https://github.com/charmbracelet/vhs)
+# Shared settings and steps for the Tc1D command-line demo GIFs
+# (https://github.com/charmbracelet/vhs).
 #
-# Run from the repository gif subdirectory in an environment where Tc1D is installed:
-#     vhs tc1d-demo.tape
+# Don't run this file directly. Run the light and dark tapes instead, from the
+# repository root, with the environment where Tc1D is installed active:
+#     vhs docs/source/gif/tc1d-demo-light.tape
+#     vhs docs/source/gif/tc1d-demo-dark.tape
+# Those two tapes set the output file and colour theme, then include this file.
 #
-# The GIF is rendered 1440 px wide (twice its display width) so it stays sharp on
-# high-resolution screens when shown with :width: 720 in docs/source/index.rst.
-
-Output tc1d-demo.gif
+# The GIFs are rendered 1440 px wide (twice their display width) so they stay sharp
+# on high-resolution screens when shown with :width: 720 in docs/source/index.rst.
 
 Set Shell "bash"
 Set FontFamily "JetBrains Mono"
@@ -14,8 +16,6 @@ Set FontSize 26
 Set Width 1440
 Set Height 1000
 Set Padding 40
-Set Theme "OneHalfLight"
-# Set Theme "Catppuccin Frappe"
 Set TypingSpeed 15ms
 Set Framerate 25
 
