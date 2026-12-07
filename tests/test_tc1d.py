@@ -1567,7 +1567,9 @@ class TestPastAgeSurfaceTimes:
             past_age_increment=past_age_increment,
             write_past_ages=True,
         )
-        past_ages = np.loadtxt(tmp_path / "csv" / "past_ages.csv", delimiter=",")
+        past_ages = np.loadtxt(
+            tmp_path / "csv" / "past_ages.csv", delimiter=",", skiprows=1
+        )
         return np.atleast_2d(past_ages)[:, 0]
 
     @pytest.mark.parametrize(
@@ -1584,6 +1586,11 @@ class TestPastAgeSurfaceTimes:
     def test_surface_times(self, monkeypatch, tmp_path, time, increment, expected):
         surface_times = self._surface_times(monkeypatch, tmp_path, time, increment)
         assert surface_times == pytest.approx(expected)
+
+    def test_header(self, monkeypatch, tmp_path):
+        self._surface_times(monkeypatch, tmp_path, 1.0, 0.5)
+        header = (tmp_path / "csv" / "past_ages.csv").read_text().splitlines()[0]
+        assert header.startswith("Time (Ma),Predicted Apatite (U-Th)/He age (Ma)")
 
     def test_increment_longer_than_model(self, monkeypatch, tmp_path):
         with pytest.warns(UserWarning, match="Only present-day ages"):
@@ -1932,6 +1939,19 @@ class TestScreenOutput:
         output = capsys.readouterr().out
         assert "--- Calculating transient thermal model ---" in output
         assert "(Pass" not in output
+
+    def test_erosion_model_label(self, monkeypatch, tmp_path, capsys):
+        stages = [
+            {
+                "type": "constant",
+                "unit": "erosion_rate",
+                "duration_myr": 1.0,
+                "parameter1": 1.0,
+            }
+        ]
+        run_forward(monkeypatch, tmp_path, ero_type=0, ero_stages=stages, verbose=1)
+        output = capsys.readouterr().out
+        assert "- Erosion model: Multi-stage erosion from YAML" in output
 
     @pytest.mark.parametrize("echo_inputs, verbose", [(True, 1), (True, 0), (False, 1)])
     def test_echo_inputs(self, monkeypatch, tmp_path, capsys, echo_inputs, verbose):
@@ -3820,3 +3840,66 @@ class TestInversionModelErrors:
             tmp_path / "csv" / "na_searcher_results.csv", delimiter=",", skiprows=1
         )
         np.testing.assert_allclose(results[:, -1], [1.0, 1.0e10, 1.0])
+
+
+class TestElevationHistory:
+    @pytest.mark.parametrize(
+        "plot_ma, expected",
+        [(True, np.linspace(1.0, 0.0, 51)), (False, np.linspace(0.0, 1.0, 51))],
+    )
+    def test_times(self, monkeypatch, tmp_path, plot_ma, expected):
+        """The elevation history should include the initial elevation and the
+        elevation at the end of each time step (50 time steps of 20 kyr)."""
+        import matplotlib
+        import matplotlib.pyplot as plt
+
+        matplotlib.use("Agg")
+        times = {}
+        savefig = plt.savefig
+
+        def capture_savefig(filename, *args, **kwargs):
+            # Times plotted in the elevation history plot
+            if "elev_hist" in str(filename):
+                times["elevation"] = plt.gcf().axes[0].lines[0].get_xdata()
+            savefig(filename, *args, **kwargs)
+
+        monkeypatch.setattr(plt, "savefig", capture_savefig)
+        run_forward(
+            monkeypatch,
+            tmp_path,
+            calc_ages=False,
+            plot_results=True,
+            plot_elevation_history=True,
+            plot_ma=plot_ma,
+            save_plots=True,
+            display_plots=False,
+        )
+        np.testing.assert_allclose(times["elevation"], expected, atol=1.0e-12)
+
+
+class TestCalculateErosionRate:
+    @pytest.mark.parametrize(
+        "ero_type, ero_options",
+        [(1, {"ero_option1": 2.0}), (6, {"ero_option1": 0.5, "ero_option3": 2.0})],
+    )
+    def test_ero_type_as_list(self, ero_type, ero_options):
+        """ero_type can be given as a single-value list, as for ero_type 0."""
+        x = np.linspace(0.0, 100.0e3, 11)
+        rates = []
+        for value in [ero_type, [ero_type]]:
+            params = init_params(ero_type=value, **ero_options)
+            vx_array, _, _, _ = calculate_erosion_rate(
+                params,
+                yr2sec(5000.0),
+                myr2sec(10.0),
+                myr2sec(5.0),
+                x,
+                np.zeros(len(x)),
+                0.0,
+                35.0e3,
+                False,
+                0.0,
+            )
+            rates.append(vx_array.copy())
+        np.testing.assert_array_equal(rates[0], rates[1])
+        assert rates[0][0] > 0.0

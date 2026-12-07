@@ -233,7 +233,7 @@ def echo_model_info(
 
     # Output erosion model
     ero_models = {
-        0: "Erosion model: Multi-stage erosion from YAML (ero_stages)",
+        0: "Multi-stage erosion from YAML (ero_stages)",
         1: "Constant",
         2: "Step-function",
         3: "Exponential decay",
@@ -1882,7 +1882,7 @@ def calculate_erosion_rate(
 
     # BG: Normalize ero_type to a scalar int (CLI stores lists; YAML may also store lists).
     ero_type = (
-        params["ero_type"][0]
+        int(params["ero_type"][0])
         if isinstance(params.get("ero_type", None), (list, tuple, np.ndarray))
         else int(params["ero_type"])
     )
@@ -1974,7 +1974,7 @@ def calculate_erosion_rate(
 
     # Constant erosion rate
     # Convert to inputting rate directly?
-    elif params["ero_type"] == 1:
+    elif ero_type == 1:
         vx_array[:] = kilo2base(params["ero_option1"]) / t_total
         vx_surf = vx_array[0]
         vx_max = abs(vx_surf)
@@ -1982,7 +1982,7 @@ def calculate_erosion_rate(
     # BG: Extended step-function erosion model to support multiple intervals
     # Collect erosion thicknesses (odd options) and transition times (even options)
     # TODO: Can this be simplified?
-    elif params["ero_type"] == 2:
+    elif ero_type == 2:
         thicknesses = []
         transition_times_sec = []
         if isinstance(params["t_total"], (list, tuple, np.ndarray)):
@@ -2033,7 +2033,7 @@ def calculate_erosion_rate(
 
     # Exponential erosion rate decay with a set characteristic time
     # Convert to inputting rate directly?
-    elif params["ero_type"] == 3:
+    elif ero_type == 3:
         erosion_magnitude = kilo2base(params["ero_option1"])
         decay_time = myr2sec(params["ero_option2"])
         ero_start = myr2sec(params["ero_option3"])
@@ -2049,7 +2049,7 @@ def calculate_erosion_rate(
         vx_max = abs(max_rate)
 
     # Emplacement and erosional removal of a thrust sheet
-    elif params["ero_type"] == 4:
+    elif ero_type == 4:
         # Calculate erosion magnitude
         erosion_magnitude = kilo2base(params["ero_option1"] + params["ero_option2"])
         ero_start = myr2sec(params["ero_option4"])
@@ -2061,7 +2061,7 @@ def calculate_erosion_rate(
         vx_max = abs(erosion_magnitude / (t_total - ero_start))
 
     # Emplacement and erosional removal of a thrust sheet
-    elif params["ero_type"] == 5:
+    elif ero_type == 5:
         # Calculate erosion magnitude
         erosion_magnitude = kilo2base(params["ero_option2"])
         ero_start = myr2sec(params["ero_option4"])
@@ -2073,7 +2073,7 @@ def calculate_erosion_rate(
         vx_max = abs(erosion_magnitude / (t_total - ero_start))
 
     # Linear change in erosion rate from a starting rate/time until an ending time
-    elif params["ero_type"] == 6:
+    elif ero_type == 6:
         init_rate = mmyr2ms(params["ero_option1"])
         rate_change_start = myr2sec(params["ero_option2"])
         final_rate = mmyr2ms(params["ero_option3"])
@@ -2093,7 +2093,7 @@ def calculate_erosion_rate(
         vx_max = max(abs(init_rate), abs(final_rate))
 
     # Convergent / extensional tectonic model
-    elif params["ero_type"] == 7:
+    elif ero_type == 7:
         init_rate = mmyr2ms(params["ero_option5"])
         rate_change_time1 = myr2sec(params["ero_option6"])
         final_rate = mmyr2ms(params["ero_option7"])
@@ -2630,7 +2630,7 @@ def read_age_data_file(file, params):
 
         # Sort arrays in reverse order using depositional ages (if there are nonzero depo ages)
         # TODO: Make this a function?
-        if depo_age.any() > 0.0:
+        if (depo_age > 0.0).any():
             rev_depo_indices = np.argsort(depo_age)[::-1]
             age_type = age_type[rev_depo_indices]
             age = age[rev_depo_indices]
@@ -2936,9 +2936,9 @@ def init_params(
     ero_option8 : float or int, default=0.0
         Erosion model option 8 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
     ero_option9 : float or int, default=0.0
-        Erosion model option 8 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
+        Erosion model option 9 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
     ero_option10 : float or int, default=0.0
-        Erosion model option 8 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
+        Erosion model option 10 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
     ero_stages : list of dict, default=None
         Erosion stages from YAML input file for ero_type 0
     mantle_velocity : float or int, default=0.0
@@ -6051,10 +6051,11 @@ def run_model(params):
                     vx_intrusion = np.interp(intrusion.base_depth, x, vx_array)
                 intrusion.base_depth -= vx_intrusion * dt
 
-            # Store tracked surface elevations and current time
+            # Store tracked surface elevations and the time at the end of this time
+            # step (curtime is the time at the start of the time step)
             if j == 0:
                 elev_list.append(elev - elev_init)
-                time_list.append(curtime / myr2sec(1.0))
+                time_list.append((idx + 1) * dt / myr2sec(1.0))
 
             # Save Temperature, depth, and pressure histories
             if j == num_pass - 1:
@@ -6644,6 +6645,7 @@ def run_model(params):
             fmt="%.8f",
             header="Time (Ma),Predicted Apatite (U-Th)/He age (Ma),Predicted Apatite fission-track age (Ma),Predicted "
             "Zircon (U-Th)/He age (Ma),Predicted Zircon fission-track age (Ma)",
+            comments="",
         )
         vprint(params, 1, f"- Past ages written to {savefile}")
 
