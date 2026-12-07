@@ -106,10 +106,10 @@ On a computer cluster a similar command might be embedded in an ``sbatch`` scrip
 
    .. code-block:: console
 
-      ========================== This is Tc1D version 0.7.0 ==========================
-      ========================== This is Tc1D version 0.7.0 ==========================
-      ========================== This is Tc1D version 0.7.0 ==========================
-      ========================== This is Tc1D version 0.7.0 ==========================
+      ========================== This is Tc1D version 0.8.0 ==========================
+      ========================== This is Tc1D version 0.8.0 ==========================
+      ========================== This is Tc1D version 0.8.0 ==========================
+      ========================== This is Tc1D version 0.8.0 ==========================
       ---------------- Starting MCMC inverse mode (single processor) -----------------
       ---------------- Starting MCMC inverse mode (single processor) -----------------
       ---------------- Starting MCMC inverse mode (single processor) -----------------
