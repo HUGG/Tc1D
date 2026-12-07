@@ -1,4 +1,4 @@
-"""Tests for thermochronometer age calculations (using tcages)."""
+"""Tests for the thermochronometer age calculations (using tcages and MadTrax)."""
 
 import numpy as np
 import pytest
@@ -19,9 +19,8 @@ TIME_HISTORY = np.linspace(0.0, myr2sec(10.0), N_STEPS)  # Seconds since model s
 TEMP_HISTORY = np.linspace(250.0, 5.0, N_STEPS)
 ZEROS = np.zeros(N_STEPS)
 
-# Order of values returned by calculate_ages_and_tcs(), apart from the
-# track-length distribution returned last
-OUTPUT_NAMES = [
+# Names of the values returned by calculate_ages_and_tcs()
+AGE_RESULT_NAMES = [
     "corr_ahe_age",
     "ahe_age",
     "ahe_temp",
@@ -33,6 +32,7 @@ OUTPUT_NAMES = [
     "zhe_temp",
     "zft_age",
     "zft_temp",
+    "aft_ftl_dist",
 ]
 
 # Reference values for the history above with default parameters, calculated
@@ -53,26 +53,41 @@ REFERENCE = {
 }
 
 
-def run_age_calculation(**param_updates):
-    """Calculates ages for the test history and returns them as a dict.
+def calculate_ages(
+    time_history, temp_history, depth_history, pressure_history, **param_updates
+):
+    """Calculates ages for a thermal history using calculate_ages_and_tcs().
 
-    The track-length distribution is included as "aft_ftl_dist".
+    The parameter values can be changed using keyword arguments. The values
+    returned by calculate_ages_and_tcs() are returned in a dictionary using the
+    names in AGE_RESULT_NAMES.
     """
-    params = init_params(
-        echo_inputs=False, echo_info=False, echo_thermal_info=False, echo_ages=False
-    )
-    params.update(ero_type=1, pad_time=0.0)
-    params.update(param_updates)
+    params = init_params(verbose=0, **param_updates)
     results = calculate_ages_and_tcs(
-        params,
-        TIME_HISTORY,
-        TEMP_HISTORY,
-        ZEROS,
-        ZEROS,
+        params, time_history, temp_history, depth_history, pressure_history
     )
-    ages = dict(zip(OUTPUT_NAMES, (float(r) for r in results[:-1])))
-    ages["aft_ftl_dist"] = results[-1]
-    return ages
+    return dict(zip(AGE_RESULT_NAMES, results))
+
+
+def run_age_calculation(**param_updates):
+    """Calculates ages for the test history above (see calculate_ages())."""
+    return calculate_ages(TIME_HISTORY, TEMP_HISTORY, ZEROS, ZEROS, **param_updates)
+
+
+def linear_cooling_ages(temp_start, duration, n_points, depth_start, **param_updates):
+    """Calculates ages for linear cooling from temp_start to 10 °C (see
+    calculate_ages()).
+
+    Cooling occurs over `duration` Myr with `n_points` points in the thermal
+    history, and the depth decreases linearly from `depth_start` (m) to zero.
+    """
+    time_history = np.linspace(0.0, myr2sec(duration), n_points)
+    temp_history = np.linspace(temp_start, 10.0, n_points)
+    depth_history = np.linspace(depth_start, 0.0, n_points)
+    pressure_history = depth_history * 2700.0 * 9.81
+    return calculate_ages(
+        time_history, temp_history, depth_history, pressure_history, **param_updates
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -111,6 +126,35 @@ def test_padding_succeeds_and_only_affects_zhe():
     assert padded["corr_zhe_age"] > unpadded["corr_zhe_age"]
 
 
+@pytest.mark.parametrize("pad_time", [0.5, 2.5, 50.0])
+def test_padding_added_to_unreset_ages(pad_time):
+    """Ages that are not reset (cooling from 40 °C) should be older by about the
+    padding time, also when it is not a whole number of Myr. The AHe and Ketcham
+    AFT ages are not tested, as they are partially reset at 40 °C during the
+    padding time."""
+    ages = {}
+    for pad in [0.0, pad_time]:
+        ages[pad] = linear_cooling_ages(
+            40.0, 20.0, 201, 5000.0, madtrax_aft=True, ketch_aft=False, pad_time=pad
+        )
+    for age in ["corr_zhe_age", "zft_age", "aft_age"]:
+        increase = ages[pad_time][age] - ages[0.0][age]
+        assert increase == pytest.approx(pad_time, rel=0.02), age
+
+
+def test_padding_does_not_change_reset_madtrax_ages():
+    """MadTrax AFT and ZFT ages that are reset (cooling from 400 °C) should not
+    change with time padding. MadTrax uses at least 100 time steps, so the ages
+    differ slightly as the padding makes the time steps longer."""
+    ages = {}
+    for pad in [0.0, 50.0]:
+        ages[pad] = linear_cooling_ages(
+            400.0, 20.0, 201, 5000.0, madtrax_aft=True, ketch_aft=False, pad_time=pad
+        )
+    assert ages[50.0]["aft_age"] == pytest.approx(ages[0.0]["aft_age"], abs=0.5)
+    assert ages[50.0]["zft_age"] == pytest.approx(ages[0.0]["zft_age"], abs=0.5)
+
+
 def test_track_length_file(tmp_path):
     results = run_age_calculation()
     write_ft_length_file(tmp_path / "ft_length.csv", results["aft_ftl_dist"])
@@ -125,6 +169,40 @@ def test_track_length_file(tmp_path):
     # Mean length from the distribution matches the reported mean length
     mean_length = (data[:, 0] * data[:, 1]).sum() * 0.1
     assert mean_length == pytest.approx(results["aft_mean_ftl"], rel=1e-3)
+
+
+def madtrax_aft_ages(madtrax_aft):
+    """Returns the ages for linear cooling from 200 to 10 °C over 50 Myr using the
+    MadTrax (madtrax_aft=True) or Ketcham AFT model."""
+    return linear_cooling_ages(
+        200.0, 50.0, 501, 8000.0, madtrax_aft=madtrax_aft, ketch_aft=not madtrax_aft
+    )
+
+
+def test_madtrax_aft_age_in_ma():
+    madtrax = madtrax_aft_ages(madtrax_aft=True)
+    ketcham = madtrax_aft_ages(madtrax_aft=False)
+    # Age should be in Ma and comparable to the Ketcham age
+    assert 0.0 < madtrax["aft_age"] < 50.0
+    assert madtrax["aft_age"] == pytest.approx(ketcham["aft_age"], rel=0.2)
+    assert 60.0 < madtrax["aft_temp"] < 150.0
+    assert 0.0 < madtrax["aft_mean_ftl"] < 17.0
+
+
+def test_madtrax_track_length_distribution():
+    """The MadTrax track-length distribution uses 1-µm bins (see
+    test_track_length_file for the Ketcham model)."""
+    results = madtrax_aft_ages(madtrax_aft=True)
+    length = results["aft_ftl_dist"][:, 0]
+    prob = results["aft_ftl_dist"][:, 1]
+    # 1-µm bins from 0-1 µm to 16-17 µm
+    assert len(length) == 17
+    assert length[0] == 0.5
+    assert length[-1] == 16.5
+    # Probability densities should integrate to one, and the mean length should
+    # match the mean length from the age model
+    assert prob.sum() == pytest.approx(1.0, abs=1e-3)
+    assert (length * prob).sum() == pytest.approx(results["aft_mean_ftl"], abs=0.05)
 
 
 def test_wrappers_match_tcages():

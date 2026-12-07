@@ -22,7 +22,6 @@ from tc1d.tc1d import (
     erosion_exponential,
     calculate_erosion_rate,
     calculate_exhumation_magnitude,
-    calculate_ages_and_tcs,
     calculate_misfit,
     calculate_num_steps,
     check_erosion_start_time,
@@ -122,7 +121,7 @@ test_ages.py.
 * he_ages (test_ages.py)
 * ft_ages (test_ages.py)
 - calculate_closure_temp
-* calculate_ages_and_tcs
+* calculate_ages_and_tcs (test_ages.py)
 * set_aft_model
 * calculate_misfit
 * check_measured_ages
@@ -345,46 +344,6 @@ def run_na_with_samples(monkeypatch, tmp_path, erosion_model, samples, run_model
         plotting={"no_display_plots": True},
     )
     run_cli(monkeypatch, tmp_path, config, run_drivers=True)
-
-
-# Names of the values returned by calculate_ages_and_tcs()
-AGE_RESULT_NAMES = [
-    "corr_ahe_age",
-    "ahe_age",
-    "ahe_temp",
-    "aft_age",
-    "aft_mean_ftl",
-    "aft_temp",
-    "corr_zhe_age",
-    "zhe_age",
-    "zhe_temp",
-    "zft_age",
-    "zft_temp",
-    "aft_ftl_dist",
-]
-
-
-def linear_cooling_ages(temp_start, duration, n_points, depth_start, **param_updates):
-    """Returns the ages for linear cooling from temp_start to 10 °C.
-
-    Cooling occurs over `duration` Myr with `n_points` points in the thermal
-    history, and the depth decreases linearly from `depth_start` (m) to zero. The
-    values returned by calculate_ages_and_tcs() are returned in a dictionary
-    using the names in AGE_RESULT_NAMES.
-    """
-    time_history = np.linspace(0.0, myr2sec(duration), n_points)
-    temp_history = np.linspace(temp_start, 10.0, n_points)
-    depth_history = np.linspace(depth_start, 0.0, n_points)
-    pressure_history = depth_history * 2700.0 * 9.81
-    params = init_params(verbose=0, **param_updates)
-    results = calculate_ages_and_tcs(
-        params,
-        time_history,
-        temp_history,
-        depth_history,
-        pressure_history,
-    )
-    return dict(zip(AGE_RESULT_NAMES, results))
 
 
 class TestConversions:
@@ -2028,50 +1987,9 @@ class TestScreenOutput:
             assert "--- Model input values ---" not in output
 
 
-class TestMadTraxAft:
-    """AFT ages and track lengths from MadTrax."""
-
-    @staticmethod
-    def _aft_results(madtrax_aft):
-        # Linear cooling from 200 to 10 °C over 50 Myr
-        return linear_cooling_ages(
-            200.0,
-            50.0,
-            501,
-            8000.0,
-            madtrax_aft=madtrax_aft,
-            ketch_aft=not madtrax_aft,
-        )
-
-    def test_madtrax_aft_age_in_ma(self):
-        madtrax = self._aft_results(madtrax_aft=True)
-        ketcham = self._aft_results(madtrax_aft=False)
-        # Age should be in Ma and comparable to the Ketcham age
-        assert 0.0 < madtrax["aft_age"] < 50.0
-        assert madtrax["aft_age"] == pytest.approx(ketcham["aft_age"], rel=0.2)
-        assert 60.0 < madtrax["aft_temp"] < 150.0
-        assert 0.0 < madtrax["aft_mean_ftl"] < 17.0
-
-
 class TestAftTrackLengths:
-    """AFT track-length distributions from the Ketcham and MadTrax models."""
-
-    @pytest.mark.parametrize("madtrax_aft", [True, False])
-    def test_track_length_distribution(self, madtrax_aft):
-        results = TestMadTraxAft._aft_results(madtrax_aft)
-        mean_ftl = results["aft_mean_ftl"]
-        length = results["aft_ftl_dist"][:, 0]
-        prob = results["aft_ftl_dist"][:, 1]
-        if madtrax_aft:
-            # 1-µm bins from 0-1 µm to 16-17 µm
-            assert len(length) == 17
-            assert length[0] == 0.5
-            assert length[-1] == 16.5
-        # Probability densities should integrate to one, and the mean length
-        # should match the mean length from the age model
-        bin_width = length[1] - length[0]
-        assert prob.sum() * bin_width == pytest.approx(1.0, abs=1e-3)
-        assert (length * prob).sum() * bin_width == pytest.approx(mean_ftl, abs=0.05)
+    """AFT track-length distribution output and plots (the distributions are
+    tested in test_ages.py)."""
 
     @pytest.mark.parametrize(
         "madtrax_aft, write_ft_lengths", [(True, True), (False, False)]
@@ -2187,42 +2105,6 @@ class TestAftModelSelection:
             run_cli(monkeypatch, tmp_path, config)
 
 
-class TestMadTraxPadTime:
-    """Time padding is included in MadTrax AFT and ZFT ages."""
-
-    @staticmethod
-    def _ages(temp_start, pad_time):
-        # Linear cooling from temp_start to 10 °C over 20 Myr
-        results = linear_cooling_ages(
-            temp_start,
-            20.0,
-            201,
-            5000.0,
-            madtrax_aft=True,
-            ketch_aft=False,
-            pad_time=pad_time,
-        )
-        # MadTrax AFT and ZFT ages
-        return results["aft_age"], results["zft_age"]
-
-    def test_padding_makes_unreset_ages_older(self):
-        # Neither age is reset when cooling from 40 °C, so the padding time
-        # should be added to both ages
-        aft_age, zft_age = self._ages(temp_start=40.0, pad_time=0.0)
-        aft_age_pad, zft_age_pad = self._ages(temp_start=40.0, pad_time=50.0)
-        assert aft_age_pad > aft_age + 40.0
-        assert zft_age_pad > zft_age + 40.0
-
-    def test_padding_does_not_change_reset_ages(self):
-        # Both ages are reset when cooling from 400 °C. MadTrax uses at least
-        # 100 time steps, so the ages differ slightly as the padding makes the
-        # time steps longer.
-        aft_age, zft_age = self._ages(temp_start=400.0, pad_time=0.0)
-        aft_age_pad, zft_age_pad = self._ages(temp_start=400.0, pad_time=50.0)
-        assert aft_age_pad == pytest.approx(aft_age, abs=0.5)
-        assert zft_age_pad == pytest.approx(zft_age, abs=0.5)
-
-
 class TestTimePadding:
     """Time padding of thermal histories."""
 
@@ -2244,15 +2126,6 @@ class TestTimePadding:
         pad_times = get_pad_times({"pad_time": pad_time}, time_ma)
         assert len(pad_times) == len(expected)
         assert np.allclose(pad_times, expected)
-
-    @pytest.mark.parametrize("pad_time", [0.5, 2.5])
-    def test_padding_added_to_unreset_ages(self, pad_time):
-        """Ages that are not reset (cooling from 40 °C) should be older by the
-        padding time, also when it is not a whole number of Myr."""
-        unpadded = linear_cooling_ages(40.0, 20.0, 201, 5000.0)
-        padded = linear_cooling_ages(40.0, 20.0, 201, 5000.0, pad_time=pad_time)
-        for age in ["corr_zhe_age", "zft_age"]:
-            assert padded[age] - unpadded[age] == pytest.approx(pad_time, abs=0.05)
 
     def test_tt_path_with_padding(self):
         params = init_params(pad_time=2.0)
