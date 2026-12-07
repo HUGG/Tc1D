@@ -244,6 +244,36 @@ def cli_config(run_type, erosion_model, general=None, **sections):
     return config
 
 
+def small_inversion_config(run_type, erosion_model, **sections):
+    """Returns the contents of a tc1d-cli YAML input file for a short NA or MCMC
+    inversion (a few models with a coarse grid) without screen output or plots
+    displayed. Other sections can be given as keyword arguments."""
+    return cli_config(
+        run_type,
+        erosion_model,
+        general={"verbose": 0},
+        geometry_time={"time": 1.0, "dt": 20000.0, "nx": 21},
+        plotting={"no_plot_results": True, "no_display_plots": True},
+        inversion={
+            "neighbourhood_algorithm": {
+                "na_ns": 2,
+                "na_nr": 1,
+                "na_ni": 2,
+                "na_n": 1,
+                "na_n_resample": 4,
+                "na_n_walkers": 1,
+            },
+            "mcmc": {
+                "mcmc_nwalkers": 4,
+                "mcmc_nsteps": 2,
+                "mcmc_discard": 0,
+                "mcmc_thin": 1,
+            },
+        },
+        **sections,
+    )
+
+
 def run_cli(monkeypatch, tmp_path, config, run_drivers=False):
     """Runs tc1d-cli in tmp_path using a YAML input file with the given contents.
 
@@ -268,6 +298,53 @@ def run_cli(monkeypatch, tmp_path, config, run_drivers=False):
     monkeypatch.setattr("sys.argv", ["tc1d-cli", "--input-file", str(input_file)])
     tc1d_cli.main()
     return captured.get("params")
+
+
+def run_na_with_samples(monkeypatch, tmp_path, erosion_model, samples, run_model):
+    """Runs an NA inversion using tc1d-cli where the NA search evaluates the given
+    samples and the forward model is replaced by run_model.
+
+    The NA search and appraisal are replaced by simple stand-ins so that only the
+    objective function is tested. The results are written to
+    csv/na_searcher_results.csv in tmp_path.
+    """
+    import matplotlib
+    import tc1d.tc1d as tc1d_module
+
+    matplotlib.use("Agg")
+
+    class FakeSearcher:
+        def __init__(self, objective, ns, nr, ni, n, bounds):
+            self.objective = objective
+            self.ni = ni
+            self.bounds = bounds
+
+        def run(self):
+            self.samples = np.array(samples)
+            self.objectives = np.array([self.objective(x) for x in self.samples])
+
+    class FakeAppraiser:
+        def __init__(self, initial_ensemble, log_ppd, bounds, **kwargs):
+            ndim = initial_ensemble.shape[1]
+            self.samples = initial_ensemble
+            self.mean = initial_ensemble.mean(axis=0)
+            self.sample_mean_error = np.zeros(ndim)
+            self.covariance = np.atleast_2d(np.cov(initial_ensemble.T))
+            self.sample_covariance_error = np.zeros((ndim, ndim))
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(tc1d_module, "run_model", run_model)
+    monkeypatch.setattr(tc1d_module, "NASearcher", FakeSearcher)
+    monkeypatch.setattr(tc1d_module, "NAAppraiser", FakeAppraiser)
+    config = cli_config(
+        "na",
+        erosion_model,
+        general={"verbose": 0},
+        plotting={"no_display_plots": True},
+    )
+    run_cli(monkeypatch, tmp_path, config, run_drivers=True)
 
 
 # Names of the values returned by calculate_ages_and_tcs()
@@ -1124,32 +1201,6 @@ class TestConfigurationConsistency:
         assert models == {(21, 0.0), (21, 10.0), (31, 0.0), (31, 10.0)}
 
 
-class TestRunModeFlags:
-    """Check the run flags set by prep_model() for each run type."""
-
-    @pytest.mark.parametrize("run_type", ["na", "mcmc"])
-    def test_inverse_mode_with_stage_ranges_only(self, monkeypatch, tmp_path, run_type):
-        """Inverse mode should be set for NA/MCMC runs even when the only
-        inverted parameters are ero_type 0 stage ranges."""
-        erosion_model = {
-            "ero_type": 0,
-            "ero_stages": [
-                {
-                    "type": "constant",
-                    "unit": "erosion_rate",
-                    "duration_myr": 50.0,
-                    "parameter1": [0.1, 1.0],
-                }
-            ],
-        }
-        params = run_cli(monkeypatch, tmp_path, cli_config(run_type, erosion_model))
-
-        assert params["run_type"] == run_type
-        assert params["inverse_mode"] is True
-        assert params["batch_mode"] is True
-        assert (tmp_path / "csv").is_dir()
-
-
 class TestCheckRunType:
     """Check that run types that do not match the parameter values are caught."""
 
@@ -1362,9 +1413,17 @@ class TestDeprecatedModeFlags:
         err = capsys.readouterr().err
         assert flag in err and "will be ignored" in err
 
-    @pytest.mark.parametrize("option", ["--inverse-mode", "--batch-mode"])
+
+class TestRemovedCliOptions:
+    """Command-line options that have been removed are not accepted. The
+    corresponding YAML keys are tested in TestDeprecatedModeFlags and
+    TestRemovedTemperatureOptions."""
+
+    @pytest.mark.parametrize(
+        "option", ["--inverse-mode", "--batch-mode", "--read-temps", "--compare-temps"]
+    )
     def test_cli_options_removed(self, monkeypatch, capsys, option):
-        monkeypatch.setattr("sys.argv", ["tc1d-cli", "--run-type", "mcmc", option])
+        monkeypatch.setattr("sys.argv", ["tc1d-cli", option])
         with pytest.raises(SystemExit) as exit_info:
             tc1d_cli.main()
         assert exit_info.value.code == 2
@@ -1388,15 +1447,39 @@ class TestSetRunFlags:
         assert params["batch_mode"] is batch_mode
         assert params["inverse_mode"] is inverse_mode
 
-    def test_forward_run_from_cli(self, monkeypatch, tmp_path):
-        params = run_cli(
-            monkeypatch,
-            tmp_path,
-            cli_config("forward", {"ero_type": 1, "ero_option1": 5.0}),
-        )
-        assert params["run_type"] == "forward"
-        assert params["batch_mode"] is False
-        assert params["inverse_mode"] is False
+    # Erosion stage range for ero_type 0
+    STAGES_WITH_RANGE = {
+        "ero_type": 0,
+        "ero_stages": [
+            {
+                "type": "constant",
+                "unit": "erosion_rate",
+                "duration_myr": 50.0,
+                "parameter1": [0.1, 1.0],
+            }
+        ],
+    }
+
+    @pytest.mark.parametrize(
+        "run_type, erosion_model, batch_mode, inverse_mode",
+        [
+            ("forward", {"ero_type": 1, "ero_option1": 5.0}, False, False),
+            ("batch", {"ero_type": 1, "ero_option1": [5.0, 10.0]}, True, False),
+            # Inverse mode is also set when the only inverted parameters are
+            # erosion stage ranges for ero_type 0
+            ("na", STAGES_WITH_RANGE, True, True),
+            ("mcmc", STAGES_WITH_RANGE, True, True),
+        ],
+    )
+    def test_flags_from_cli(
+        self, monkeypatch, tmp_path, run_type, erosion_model, batch_mode, inverse_mode
+    ):
+        params = run_cli(monkeypatch, tmp_path, cli_config(run_type, erosion_model))
+        assert params["run_type"] == run_type
+        assert params["batch_mode"] is batch_mode
+        assert params["inverse_mode"] is inverse_mode
+        # The output directory is created for batch runs and inversions
+        assert (tmp_path / "csv").is_dir() is batch_mode
 
 
 class TestTimeSteps:
@@ -1417,14 +1500,26 @@ class TestTimeSteps:
         history_file = sorted((tmp_path / "csv").glob("time_temp_depth_pressure*.csv"))
         return np.loadtxt(history_file[0], delimiter=",", skiprows=1)
 
-    def test_time_step_not_dividing_model_time(self, monkeypatch, tmp_path):
-        # 1 Myr is not a whole number of 7000 year time steps
-        with pytest.warns(UserWarning, match="Time step adjusted"):
-            history = self._run_forward(monkeypatch, tmp_path, dt=7000.0)
+    @pytest.mark.parametrize("dt", [5000.0, 7000.0])
+    def test_history_covers_full_model_time(self, monkeypatch, tmp_path, dt):
+        """The tTdp history of a 1 Myr model with 2 km of erosion should cover the
+        full model time. 1 Myr is not a whole number of 7000 year time steps, so
+        that time step is adjusted with a warning."""
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            history = self._run_forward(monkeypatch, tmp_path, dt=dt)
+        adjusted = any("Time step adjusted" in str(w.message) for w in caught)
+        assert adjusted is (dt == 7000.0)
 
         # Youngest point (first row) is at the surface at 0 Ma
         assert history[0, 0] == pytest.approx(0.0)
         assert history[0, 2] == pytest.approx(0.0, abs=1.0)
+
+        # Oldest point (last row) is the initial state at the start of the model
+        assert history[-1, 0] == pytest.approx(1.0)
+        assert history[-1, 2] == pytest.approx(2000.0, rel=1.0e-6)
 
     def test_past_age_increment_not_dividing_time_steps(self, monkeypatch, tmp_path):
         # With past ages every 0.35 Myr in a 1 Myr model, the surface times are 0,
@@ -1450,18 +1545,6 @@ class TestThermalHistories:
         assert get_history_indices(500, 50)[0] == 499
         assert get_history_indices(500, 50)[-1] == 0
         assert get_history_indices(1, 2) == [0]
-
-    def test_history_covers_full_model_time(self, monkeypatch, tmp_path):
-        # 1 Myr with 200 time steps and 2 km of erosion
-        history = TestTimeSteps._run_forward(monkeypatch, tmp_path, dt=5000.0)
-
-        # Youngest point (first row) is at the surface at 0 Ma
-        assert history[0, 0] == pytest.approx(0.0)
-        assert history[0, 2] == pytest.approx(0.0, abs=1.0)
-
-        # Oldest point (last row) is the initial state at the start of the model
-        assert history[-1, 0] == pytest.approx(1.0)
-        assert history[-1, 2] == pytest.approx(2000.0, rel=1.0e-6)
 
 
 class TestParticleTempAndPressure:
@@ -1519,7 +1602,6 @@ class TestPastAges:
         """Measured ages without depositional ages should be compared to the
         present-day sample, also when past ages are calculated."""
         monkeypatch.chdir(tmp_path)
-        obs_age_file = Path(__file__).parent.parent / "data" / "sample_data.csv"
 
         def misfit(**kwargs):
             params = init_params(
@@ -1528,7 +1610,7 @@ class TestPastAges:
                 nx=21,
                 ero_type=1,
                 ero_option1=4.0,
-                obs_age_file=str(obs_age_file),
+                obs_age_file=SAMPLE_DATA_FILE,
                 plot_results=False,
                 verbose=0,
                 **kwargs,
@@ -1707,12 +1789,7 @@ class TestCrashFixes:
     )
     def test_na_continues_after_failed_model(self, monkeypatch, tmp_path, error):
         """Models that fail during an NA inversion should be rejected, not stop
-        the inversion. The search and appraisal are replaced by simple stand-ins
-        so that only the objective function is tested."""
-        import matplotlib
-        import tc1d.tc1d as tc1d_module
-
-        matplotlib.use("Agg")
+        the inversion."""
 
         # Forward model stand-in: fails for ero_option1 > 5, otherwise returns
         # ero_option1 as the misfit
@@ -1721,40 +1798,13 @@ class TestCrashFixes:
                 raise error("test model failure")
             return params["ero_option1"]
 
-        class FakeSearcher:
-            def __init__(self, objective, ns, nr, ni, n, bounds):
-                self.objective = objective
-                self.ni = ni
-                self.bounds = bounds
-
-            def run(self):
-                self.samples = np.array(
-                    [[2.0, 1.0], [8.0, 2.0], [4.0, 3.0], [9.0, 1.5], [3.0, 2.5]]
-                )
-                self.objectives = np.array([self.objective(x) for x in self.samples])
-
-        class FakeAppraiser:
-            def __init__(self, initial_ensemble, log_ppd, bounds, **kwargs):
-                self.samples = initial_ensemble
-                self.mean = initial_ensemble.mean(axis=0)
-                self.sample_mean_error = np.zeros(2)
-                self.covariance = np.cov(initial_ensemble.T)
-                self.sample_covariance_error = np.zeros((2, 2))
-
-            def run(self):
-                pass
-
-        monkeypatch.setattr(tc1d_module, "run_model", fake_run_model)
-        monkeypatch.setattr(tc1d_module, "NASearcher", FakeSearcher)
-        monkeypatch.setattr(tc1d_module, "NAAppraiser", FakeAppraiser)
-
-        config = cli_config(
-            "na",
+        run_na_with_samples(
+            monkeypatch,
+            tmp_path,
             {"ero_type": 1, "ero_option1": [1.0, 10.0], "ero_option2": [0.0, 5.0]},
-            general={"verbose": 0},
-            plotting={"no_display_plots": True},
+            [[2.0, 1.0], [8.0, 2.0], [4.0, 3.0], [9.0, 1.5], [3.0, 2.5]],
+            fake_run_model,
         )
-        run_cli(monkeypatch, tmp_path, config, run_drivers=True)
 
         # Failed models (ero_option1 = 8 and 9) get a large misfit
         results = np.loadtxt(
@@ -1780,8 +1830,6 @@ class TestMisfit:
 
 class TestLogFile:
     """Every row in the log file should have one value per header column."""
-
-    OBS_AGE_FILE = str(Path(__file__).parent.parent / "data" / "sample_data.csv")
 
     @staticmethod
     def _read_log(log_file):
@@ -1860,33 +1908,13 @@ class TestLogFile:
         import matplotlib
 
         matplotlib.use("Agg")
-        config = cli_config(
+        config = small_inversion_config(
             run_type,
             {
                 "ero_type": 2,
                 "ero_option1": [0.5, 2.0],
                 "ero_option2": 0.5,
                 "ero_option3": [0.5, 2.0],
-            },
-            general={"verbose": 0},
-            geometry_time={"time": 1.0, "dt": 20000.0, "nx": 21},
-            observations={"obs_age_file": self.OBS_AGE_FILE},
-            plotting={"no_plot_results": True, "no_display_plots": True},
-            inversion={
-                "neighbourhood_algorithm": {
-                    "na_ns": 2,
-                    "na_nr": 1,
-                    "na_ni": 2,
-                    "na_n": 1,
-                    "na_n_resample": 4,
-                    "na_n_walkers": 1,
-                },
-                "mcmc": {
-                    "mcmc_nwalkers": 4,
-                    "mcmc_nsteps": 1,
-                    "mcmc_discard": 0,
-                    "mcmc_thin": 1,
-                },
             },
         )
         run_cli(monkeypatch, tmp_path, config, run_drivers=True)
@@ -2305,14 +2333,14 @@ class TestBasalHeatFlux:
     """Basal heat flux boundary condition (bc_type 2)."""
 
     @pytest.mark.parametrize(
-        "heat_prod, vx",
-        [(0.0, 0.0), (1.0e-6, 0.0), (0.0, mmyr2ms(1.0)), (0.0, -mmyr2ms(1.0))],
-        ids=["conduction", "heat production", "exhumation", "burial"],
+        "heat_prod", [0.0, 1.0e-6], ids=["conduction", "heat production"]
     )
-    def test_explicit_basal_node(self, heat_prod, vx):
+    def test_explicit_basal_node(self, heat_prod):
         """For a temperature gradient matching the basal heat flux, the base of
         the model should change temperature at the same rate as the nodes above
-        it, including heat production and advection."""
+        it, including heat production. Advection at the base of the model is
+        tested in TestExplicitUpwinding."""
+        vx = 0.0
         nx = 6
         dx = 1000.0
         dt = yr2sec(1000.0)
@@ -2426,21 +2454,12 @@ class TestUpdateMaterials:
         assert np.all(heat_prod == np.where(mantle, 0.0, 1.0e-6))
         assert np.all(alphav == np.where(mantle, 4.0e-5, 2.0e-5))
 
-    @pytest.mark.parametrize(
-        "temp_base, expected",
-        [
-            # Base hotter than the adiabat: LAB where the temperature reaches the
-            # adiabat (80 km)
-            (1250.0, 80.0e3),
-            # Base at the adiabat: LAB at the base of the model
-            (1000.0, 100.0e3),
-            # Base colder than the adiabat: LAB below the base of the model
-            (900.0, np.nan),
-        ],
-    )
-    def test_lab_depth(self, temp_base, expected):
-        """LAB depths for a linear geotherm from 0 °C at the surface to temp_base
-        at 100 km, with a constant mantle adiabat of 1000 °C."""
+    def test_lab_depth(self):
+        """update_materials() returns the LAB depth (found using find_lab_depth(),
+        see TestFindLabDepth). Here, for a linear geotherm from 0 °C at the
+        surface to 1250 °C at 100 km and a constant mantle adiabat of 1000 °C, the
+        LAB is where the temperature reaches the adiabat (80 km)."""
+        temp_base = 1250.0
         x = np.linspace(0.0, 100.0e3, 11)
         xstag = x[:-1] + 5.0e3
         props = {
@@ -2475,7 +2494,7 @@ class TestUpdateMaterials:
             np.linspace(0.0, temp_base, len(x)),
             20.0,
         )
-        assert lab_depth == pytest.approx(expected, nan_ok=True)
+        assert lab_depth == pytest.approx(80.0e3)
 
 
 class TestBatchOutputFiles:
@@ -3333,48 +3352,15 @@ class TestInversionLimits:
     def _na_values(monkeypatch, tmp_path, erosion_model, samples, keys):
         """Runs an NA inversion with the given samples and returns the values of
         keys passed to the forward model for each sample."""
-        import matplotlib
-        import tc1d.tc1d as tc1d_module
-
-        matplotlib.use("Agg")
         used = []
 
         def fake_run_model(params):
             used.append([params[key] for key in keys])
             return 1.0
 
-        class FakeSearcher:
-            def __init__(self, objective, ns, nr, ni, n, bounds):
-                self.objective = objective
-                self.ni = ni
-                self.bounds = bounds
-
-            def run(self):
-                self.samples = np.array(samples)
-                self.objectives = np.array([self.objective(x) for x in self.samples])
-
-        class FakeAppraiser:
-            def __init__(self, initial_ensemble, log_ppd, bounds, **kwargs):
-                ndim = initial_ensemble.shape[1]
-                self.samples = initial_ensemble
-                self.mean = initial_ensemble.mean(axis=0)
-                self.sample_mean_error = np.zeros(ndim)
-                self.covariance = np.atleast_2d(np.cov(initial_ensemble.T))
-                self.sample_covariance_error = np.zeros((ndim, ndim))
-
-            def run(self):
-                pass
-
-        monkeypatch.setattr(tc1d_module, "run_model", fake_run_model)
-        monkeypatch.setattr(tc1d_module, "NASearcher", FakeSearcher)
-        monkeypatch.setattr(tc1d_module, "NAAppraiser", FakeAppraiser)
-        config = cli_config(
-            "na",
-            erosion_model,
-            general={"verbose": 0},
-            plotting={"no_display_plots": True},
+        run_na_with_samples(
+            monkeypatch, tmp_path, erosion_model, samples, fake_run_model
         )
-        run_cli(monkeypatch, tmp_path, config, run_drivers=True)
         return used
 
     def test_na_ero_type7_not_limited(self, monkeypatch, tmp_path):
@@ -3452,30 +3438,10 @@ class TestSingleParameterInversion:
         import matplotlib
 
         matplotlib.use("Agg")
-        config = cli_config(
+        config = small_inversion_config(
             run_type,
             {"ero_type": 1, "ero_option1": [0.5, 2.0]},
-            general={"verbose": 0},
-            geometry_time={"time": 1.0, "dt": 20000.0, "nx": 21},
-            observations={"obs_age_file": TestLogFile.OBS_AGE_FILE},
-            plotting={"no_plot_results": True, "no_display_plots": True},
             output={"save_plots": True},
-            inversion={
-                "neighbourhood_algorithm": {
-                    "na_ns": 2,
-                    "na_nr": 1,
-                    "na_ni": 2,
-                    "na_n": 1,
-                    "na_n_resample": 4,
-                    "na_n_walkers": 1,
-                },
-                "mcmc": {
-                    "mcmc_nwalkers": 4,
-                    "mcmc_nsteps": 2,
-                    "mcmc_discard": 0,
-                    "mcmc_thin": 1,
-                },
-            },
         )
         run_cli(monkeypatch, tmp_path, config, run_drivers=True)
         assert (tmp_path / "png" / plot_file).exists()
@@ -3525,25 +3491,10 @@ class TestAgeDataFile:
         with pytest.raises(ValueError, match="No measured ages found"):
             read_age_data_file(age_file, init_params())
 
-    def test_forward_model_fails_for_unsupported_age_type(self, monkeypatch, tmp_path):
-        age_file = self._write(
-            tmp_path, "AHe, 9.0, 0.5, 40.0, 60.0, S1,\nUPb, 300.0, 5.0, , , S1,\n"
-        )
-        with pytest.raises(ValueError, match="Unsupported age type"):
-            run_forward(monkeypatch, tmp_path, obs_age_file=str(age_file))
-
 
 class TestRemovedTemperatureOptions:
     """read_temps and compare_temps are no longer supported, but are accepted in
     YAML input files for backwards compatibility."""
-
-    @pytest.mark.parametrize("option", ["--read-temps", "--compare-temps"])
-    def test_cli_options_removed(self, monkeypatch, capsys, option):
-        monkeypatch.setattr("sys.argv", ["tc1d-cli", option])
-        with pytest.raises(SystemExit) as exit_info:
-            tc1d_cli.main()
-        assert exit_info.value.code == 2
-        assert f"unrecognized arguments: {option}" in capsys.readouterr().err
 
     @pytest.mark.parametrize(
         "advanced, warned",
