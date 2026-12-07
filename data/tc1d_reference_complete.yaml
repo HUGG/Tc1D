@@ -12,10 +12,17 @@
 # - Do not define the same YAML key twice: the last occurrence wins.
 # - Parameters omitted from YAML fall back to tc1d-cli defaults.
 # - For forward runs, use scalar values.
-# - For batch/inverse-capable parameters, the CLI convention is [min, max] or a list
-#   of values. At present, YAML list/range support is fully implemented for the
-#   intrusion parameters and ero_option1..10. Geometry/material/thermal list support
-#   will be checked/fixed separately in the CLI mapping.
+# - For batch runs, a list of values can be given (e.g., k_crust: [2.0, 3.0]) for
+#   the numerical parameters in the geometry_time, materials, thermal_model,
+#   intrusion_model, erosion_model and age_prediction sections, except ero_type,
+#   past_age_increment and the MadTrax kinetic models. A model is run for each
+#   combination of values (all permutations).
+# - For NA and MCMC inversions, the parameters to invert are given as a range
+#   [min, max]. This is possible for the same parameters as for batch runs, except
+#   length, nx, time, dt, solution_type, bc_type, ap_rad, ap_uranium, ap_thorium,
+#   zr_rad, zr_uranium and zr_thorium, which can only be explored in batch runs.
+# - Only one erosion model type (ero_type) can be used, as the erosion model options
+#   (ero_option1 to ero_option10) have different meanings for each type.
 #
 # Main units
 # ----------
@@ -37,9 +44,8 @@
 # ==============================================================================
 general:
   run_type: "forward"          # Run mode: forward / batch / na / mcmc.
-  batch_mode: false            # Internal CLI batch flag; normally false for forward runs.
-  inverse_mode: false          # Must be true for NA/MCMC and false for forward/batch.
-  debug: false                 # Print additional debugging information.
+  verbose: 1                   # Screen output: 0 = minimal, 1 = standard, 2 = extended/debug.
+  debug: false                 # Print additional debugging information (equivalent to verbose: 2).
 
   # Screen-output controls.
   echo_inputs: false           # Print the input parameter values.
@@ -173,8 +179,8 @@ erosion_model:
   #   7 = convergent/extensional tectonics
   ero_type: 0
 
-  mantle_velocity: 0.0         # Mantle vertical velocity [mm yr^-1] for fixed-Moho/
-                                # crustal-uplift configurations.
+  mantle_velocity: 0.0         # Mantle vertical velocity [mm yr^-1] for crustal
+                                # uplift models (crustal_uplift: true).
 
   # ero_option1..10 are model-specific parameters used by ero_type 1-7.
   # They are omitted from the active configuration because ero_type=0 is used.
@@ -213,7 +219,7 @@ age_prediction:
   no_calc_ages: false           # false = calculate thermochronometer ages.
 
   ketch_aft: true               # Use Ketcham AFT model.
-  madtrax_aft: false            # Use MadTrax apatite FT model instead/also as configured.
+  madtrax_aft: false            # Use MadTrax apatite FT model instead of Ketcham.
 
   madtrax_aft_kinetic_model: 1  # MadTrax apatite FT kinetic model selector.
   madtrax_zft_kinetic_model: 1  # MadTrax zircon FT kinetic model selector.
@@ -304,14 +310,7 @@ output:
   save_plots: true              # Save generated figures.
 
 # ==============================================================================
-# 11) Advanced
-# ==============================================================================
-advanced:
-  read_temps: false             # Read a pre-existing temperature history.
-  compare_temps: false          # Compare calculated temperatures with a supplied history.
-
-# ==============================================================================
-# 12) Inversion hyperparameters
+# 11) Inversion hyperparameters
 # ==============================================================================
 inversion:
   neighbourhood_algorithm:

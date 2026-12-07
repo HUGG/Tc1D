@@ -31,8 +31,11 @@ except ImportError:
 YAML_ALLOWED_KEYS = {
     "general": {
         "run_type",
+        # batch_mode and inverse_mode are accepted for backwards compatibility,
+        # but are ignored (see _apply_yaml_to_args() function)
         "batch_mode",
         "inverse_mode",
+        "verbose",
         "debug",
         "echo_inputs",
         "no_echo_info",
@@ -157,6 +160,8 @@ YAML_ALLOWED_KEYS = {
         "write_ft_lengths",
         "save_plots",
     },
+    # read_temps and compare_temps are accepted for backwards compatibility, but
+    # are ignored (see _apply_yaml_to_args() function)
     "advanced": {
         "read_temps",
         "compare_temps",
@@ -278,16 +283,35 @@ def _load_yaml_dict(path: str) -> dict:
     return data
 
 
-def _as_list(x):
-    """Keep argparse nargs='+' behaviour: store scalars as one-element lists."""
-    return x if isinstance(x, list) else [x]
+def _cli_warning(message: str, details: list | None = None) -> None:
+    """Print a warning from tc1d-cli to stderr.
+
+    The message is printed with the prefix "tc1d-cli: warning: " followed by any
+    additional lines in details (printed as given).
+    """
+    print(f"tc1d-cli: warning: {message}", file=sys.stderr)
+    for line in details or []:
+        print(line, file=sys.stderr)
 
 
 def _as_float_list(x):
-    """Return a list[float] from a YAML scalar or list."""
+    """Return a list[float] from a YAML scalar or list.
+
+    As for argparse nargs='+' arguments, scalars are stored as one-element lists.
+    """
     if isinstance(x, list):
         return [float(v) for v in x]
     return [float(x)]
+
+
+def _as_int_list(x):
+    """Return a list[int] from a YAML scalar or list.
+
+    As for argparse nargs='+' arguments, scalars are stored as one-element lists.
+    """
+    if isinstance(x, list):
+        return [int(v) for v in x]
+    return [int(x)]
 
 
 def _as_bool(x) -> bool:
@@ -321,8 +345,7 @@ def _apply_yaml_to_args(args, y: dict) -> None:
     if isinstance(g, dict):
         for k in (
             "run_type",
-            "batch_mode",
-            "inverse_mode",
+            "verbose",
             "debug",
             "echo_inputs",
             "no_echo_info",
@@ -331,9 +354,9 @@ def _apply_yaml_to_args(args, y: dict) -> None:
         ):
             if k in g:
                 # booleans:
-                if k in (
-                    "batch_mode",
-                    "inverse_mode",
+                if k == "verbose":
+                    setattr(args, k, int(g[k]))
+                elif k in (
                     "debug",
                     "echo_inputs",
                     "no_echo_info",
@@ -344,17 +367,36 @@ def _apply_yaml_to_args(args, y: dict) -> None:
                 else:
                     setattr(args, k, g[k])
 
+        # batch_mode and inverse_mode are no longer used as inputs as the run mode is
+        # defined exclusively by run_type. However, they are still accepted for
+        # backwards compatibility with older input files (their values are ignored).
+        # A warning is only given when one of these values conflicts with run_type.
+        if "inverse_mode" in g or "batch_mode" in g:
+            run_type = str(args.run_type).strip().lower()
+        if "inverse_mode" in g and _as_bool(g["inverse_mode"]) != (
+            run_type in ("na", "mcmc")
+        ):
+            _cli_warning(
+                f"inverse_mode={_as_bool(g['inverse_mode'])} in the YAML input file "
+                f"will be ignored. The run mode is set by run_type ({run_type!r})."
+            )
+        if "batch_mode" in g and _as_bool(g["batch_mode"]) and run_type != "batch":
+            _cli_warning(
+                "batch_mode=True in the YAML input file will be ignored. "
+                f"The run mode is set by run_type ({run_type!r})."
+            )
+
     # ---- geometry_time
     gt = y.get("geometry_time", {})
     if isinstance(gt, dict):
         if "length" in gt:
-            args.length = _as_list(float(gt["length"]))
+            args.length = _as_float_list(gt["length"])
         if "nx" in gt:
-            args.nx = _as_list(int(gt["nx"]))
+            args.nx = _as_int_list(gt["nx"])
         if "time" in gt:
-            args.time = _as_list(float(gt["time"]))
+            args.time = _as_float_list(gt["time"])
         if "dt" in gt:
-            args.dt = _as_list(float(gt["dt"]))
+            args.dt = _as_float_list(gt["dt"])
 
         for k in (
             "init_moho_depth",
@@ -363,7 +405,7 @@ def _apply_yaml_to_args(args, y: dict) -> None:
             "removal_end_time",
         ):
             if k in gt:
-                setattr(args, k, _as_list(float(gt[k])))
+                setattr(args, k, _as_float_list(gt[k]))
 
         for k in ("crustal_uplift", "fixed_moho"):
             if k in gt:
@@ -389,25 +431,25 @@ def _apply_yaml_to_args(args, y: dict) -> None:
         )
         for k in list_float_keys:
             if k in m:
-                setattr(args, k, _as_list(float(m[k])))
+                setattr(args, k, _as_float_list(m[k]))
 
     # ---- thermal_model
     th = y.get("thermal_model", {})
     if isinstance(th, dict):
         if "solution_type" in th:
-            args.solution_type = _as_list(int(th["solution_type"]))
+            args.solution_type = _as_int_list(th["solution_type"])
         if "no_mantle_adiabat" in th:
             args.no_mantle_adiabat = _as_bool(th["no_mantle_adiabat"])
         if "bc_type" in th:
-            args.bc_type = _as_list(int(th["bc_type"]))
+            args.bc_type = _as_int_list(th["bc_type"])
         if "temp_surf" in th:
-            args.temp_surf = _as_list(float(th["temp_surf"]))
+            args.temp_surf = _as_float_list(th["temp_surf"])
         if "temp_base" in th:
-            args.temp_base = _as_list(float(th["temp_base"]))
+            args.temp_base = _as_float_list(th["temp_base"])
         if "flux_base" in th:
-            args.flux_base = _as_list(float(th["flux_base"]))
+            args.flux_base = _as_float_list(th["flux_base"])
         if "temp_adiabat_ref" in th:
-            args.temp_adiabat_ref = _as_list(float(th["temp_adiabat_ref"]))
+            args.temp_adiabat_ref = _as_float_list(th["temp_adiabat_ref"])
 
     # ---- intrusion_model
     intr = y.get("intrusion_model", {})
@@ -427,11 +469,11 @@ def _apply_yaml_to_args(args, y: dict) -> None:
     e = y.get("erosion_model", {})
     if isinstance(e, dict):
         if "vx_init" in e:
-            args.vx_init = _as_list(float(e["vx_init"]))
+            args.vx_init = _as_float_list(e["vx_init"])
         if "mantle_velocity" in e:
-            args.mantle_velocity = _as_list(float(e["mantle_velocity"]))
+            args.mantle_velocity = _as_float_list(e["mantle_velocity"])
         if "ero_type" in e:
-            args.ero_type = _as_list(int(e["ero_type"]))
+            args.ero_type = _as_int_list(e["ero_type"])
         # BG: keep YAML-defined stages in the raw YAML dict 'y',
         # but also attach them to args for convenience/debug (not an argparse option).
         if "ero_stages" in e:
@@ -463,7 +505,7 @@ def _apply_yaml_to_args(args, y: dict) -> None:
             "pad_time",
         ):
             if k in ap:
-                setattr(args, k, _as_list(float(ap[k])))
+                setattr(args, k, _as_float_list(ap[k]))
 
         if "past_age_increment" in ap:
             args.past_age_increment = float(ap["past_age_increment"])
@@ -521,7 +563,7 @@ def _apply_yaml_to_args(args, y: dict) -> None:
         if "mantle_solidus_xoh" in pl:
             args.mantle_solidus_xoh = float(pl["mantle_solidus_xoh"])
         if "t_plots" in pl:
-            args.t_plots = list(pl["t_plots"])
+            args.t_plots = _as_float_list(pl["t_plots"])
 
     # ---- output
     out = y.get("output", {})
@@ -543,11 +585,18 @@ def _apply_yaml_to_args(args, y: dict) -> None:
                 setattr(args, k, str(out[k]))
 
     # ---- advanced
+    # read_temps and compare_temps are no longer supported, but are still accepted
+    # for backwards compatibility with older input files (their values are ignored).
+    # A warning is only given when one of these options is enabled.
     adv = y.get("advanced", {})
     if isinstance(adv, dict):
         for k in ("read_temps", "compare_temps"):
-            if k in adv:
-                setattr(args, k, _as_bool(adv[k]))
+            if k in adv and _as_bool(adv[k]):
+                _cli_warning(
+                    f"{k}=True in the YAML input file will be ignored, as this option "
+                    "is no longer supported. For model comparisons, temperatures can be "
+                    "written to a file using the option write_temps."
+                )
 
     # ---- inversion hyperparameters
     inv = y.get("inversion", {})
@@ -583,8 +632,7 @@ def _warn_yaml_cli_conflicts(parser, cli_args, default_args, y: dict) -> None:
     # Map: (yaml_section, yaml_key) -> argparse dest
     mapping = {
         ("general", "run_type"): "run_type",
-        ("general", "batch_mode"): "batch_mode",
-        ("general", "inverse_mode"): "inverse_mode",
+        ("general", "verbose"): "verbose",
         ("general", "debug"): "debug",
         ("general", "echo_inputs"): "echo_inputs",
         ("general", "no_echo_info"): "no_echo_info",
@@ -614,8 +662,6 @@ def _warn_yaml_cli_conflicts(parser, cli_args, default_args, y: dict) -> None:
         ("output", "write_age_output"): "write_age_output",
         ("output", "write_ft_lengths"): "write_ft_lengths",
         ("output", "save_plots"): "save_plots",
-        ("advanced", "read_temps"): "read_temps",
-        ("advanced", "compare_temps"): "compare_temps",
     }
 
     # Add ero_option1..10
@@ -641,20 +687,17 @@ def _warn_yaml_cli_conflicts(parser, cli_args, default_args, y: dict) -> None:
     if not conflicts:
         return
 
-    msg_lines = [
-        "YAML input file is active: YAML values override CLI flags for the same keys.",
-        "Ignored CLI flags (also defined in YAML):",
-    ]
+    details = ["Ignored CLI flags (also defined in YAML):"]
     for dest, cli_val, y_val in conflicts:
-        msg_lines.append(f"  - {dest}: CLI={cli_val!r} ignored, YAML={y_val!r} used")
-
-    msg_lines.append(
+        details.append(f"  - {dest}: CLI={cli_val!r} ignored, YAML={y_val!r} used")
+    details.append(
         "Tip: remove the key from YAML if you want to control it from the command line."
     )
 
-    print("tc1d-cli: warning: " + msg_lines[0], file=sys.stderr)
-    for line in msg_lines[1:]:
-        print(line, file=sys.stderr)
+    _cli_warning(
+        "YAML input file is active: YAML values override CLI flags for the same keys.",
+        details,
+    )
 
 
 def validate_args(args, parser, y=None) -> None:
@@ -664,7 +707,7 @@ def validate_args(args, parser, y=None) -> None:
     """
 
     # -------------------------
-    # 1) run_type / inverse_mode / batch_mode
+    # 1) run_type
     # -------------------------
     run_type = str(args.run_type).strip().lower()
     valid_run_types = {"forward", "batch", "na", "mcmc"}
@@ -673,23 +716,9 @@ def validate_args(args, parser, y=None) -> None:
             f"--run-type must be one of {sorted(valid_run_types)}, got: {args.run_type!r}"
         )
 
-    # Define "truth" from run_type
-    # - forward/batch => inverse_mode should be False
-    # - na/mcmc       => inverse_mode should be True
-    if run_type in {"na", "mcmc"} and not args.inverse_mode:
-        parser.error(
-            f"Inconsistent config: run_type='{run_type}' requires inverse_mode=true"
-        )
-    if run_type in {"forward", "batch"} and args.inverse_mode:
-        parser.error(
-            f"Inconsistent config: run_type='{run_type}' is not compatible with inverse_mode=true"
-        )
-
-    # batch_mode: batch_mode only meaningful for batch runs
-    if args.batch_mode and run_type != "batch":
-        parser.error(
-            "Inconsistent config: batch_mode=true is only valid when run_type='batch'"
-        )
+    # verbose: values from YAML files are not checked by argparse
+    if args.verbose not in (0, 1, 2):
+        parser.error(f"verbose must be 0, 1, or 2, got: {args.verbose!r}")
 
     # -------------------------
     # 2) Erosion model consistency (including YAML inversion ranges)
@@ -731,14 +760,14 @@ def main():
         description="Calculates transient 1D temperatures and thermochronometer ages",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("-v", "--version", action="version", version=__version__)
+    parser.add_argument("-V", "--version", action="version", version=__version__)
     general = parser.add_argument_group(
         "General options", "Options for various general features"
     )
     general.add_argument(
         "--echo-inputs",
         dest="echo_inputs",
-        help="Print input values to the screen",
+        help="Print the model input values (after applying any YAML inputs) to the screen",
         action="store_true",
         default=False,
     )
@@ -771,22 +800,17 @@ def main():
         type=str,
     )
     general.add_argument(
-        "--batch-mode",
-        dest="batch_mode",
-        help="Enable batch mode (no screen output, outputs writen to file)",
-        action="store_true",
-        default=False,
-    )
-    general.add_argument(
-        "--inverse-mode",
-        dest="inverse_mode",
-        help="Enable inverse mode",
-        action="store_true",
-        default=False,
+        "-v",
+        "--verbose",
+        dest="verbose",
+        help="Screen output level: 0 = minimal, 1 = standard, 2 = extended/debug",
+        default=1,
+        type=int,
+        choices=[0, 1, 2],
     )
     general.add_argument(
         "--debug",
-        help="Enable debug output",
+        help="Enable debug output (same as --verbose 2)",
         action="store_true",
         default=False,
     )
@@ -1185,7 +1209,7 @@ def main():
     erosion.add_argument(
         "--mantle-velocity",
         dest="mantle_velocity",
-        help="Velocity for mantle movement in fixed-Moho models (mm/yr)",
+        help="Velocity for mantle movement in crustal uplift models (mm/yr)",
         nargs="+",
         default=[0.0],
         type=float,
@@ -1203,14 +1227,14 @@ def main():
     prediction.add_argument(
         "--ketch-aft",
         dest="ketch_aft",
-        help="Use the Ketcham et al. (2007) model for predicting FT ages",
+        help="Use the Ketcham et al. (1999) model for predicting FT ages (default, unless --madtrax-aft is used)",
         action="store_true",
         default=True,
     )
     prediction.add_argument(
         "--madtrax-aft",
         dest="madtrax_aft",
-        help="Use the MadTrax algorithm for predicting apatite FT ages",
+        help="Use the MadTrax algorithm instead of the Ketcham model for predicting apatite FT ages",
         action="store_true",
         default=False,
     )
@@ -1652,24 +1676,6 @@ def main():
         action="store_true",
         default=False,
     )
-    advanced = parser.add_argument_group(
-        "Advanced options", "Options for advanced users"
-    )
-    advanced.add_argument(
-        "--read-temps",
-        dest="read_temps",
-        help="Read temperatures from a file",
-        action="store_true",
-        default=False,
-    )
-    advanced.add_argument(
-        "--compare-temps",
-        dest="compare_temps",
-        help="Compare model temperatures to those from a file",
-        action="store_true",
-        default=False,
-    )
-
     args = parser.parse_args()
 
     # Parse twice: defaults vs actual CLI, to detect what the user explicitly set.
@@ -1717,6 +1723,12 @@ def main():
     display_plots = not args.no_display_plots
     plot_ma = not args.plot_myr
 
+    # Ensure verbose = 2 if debug is set
+    if args.debug:
+        verbose = 2
+    else:
+        verbose = args.verbose
+
     params = {
         "cmd_line_call": True,
         "echo_inputs": args.echo_inputs,
@@ -1737,15 +1749,15 @@ def main():
         "invert_tt_plot": args.invert_tt_plot,
         "watch_it_exhume": args.watch_it_exhume,
         "run_type": args.run_type,
-        "batch_mode": args.batch_mode,
-        "inverse_mode": args.inverse_mode,
+        # Internal flags, set by prep_model() based on run_type
+        "batch_mode": False,
+        "inverse_mode": False,
+        # End internal flags
         "mantle_adiabat": mantle_adiabat,
         "solution_type": args.solution_type,
-        "read_temps": args.read_temps,
-        "compare_temps": args.compare_temps,
         "write_temps": args.write_temps,
         "write_age_output": args.write_age_output,
-        "debug": args.debug,
+        "verbose": verbose,
         "madtrax_aft": args.madtrax_aft,
         "madtrax_aft_kinetic_model": args.madtrax_aft_kinetic_model,
         "madtrax_zft_kinetic_model": args.madtrax_zft_kinetic_model,

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tc1d"
-version = "0.7.0"
+version = "0.8.0"
 authors = [
     {name = "Dave Whipp", email = "david.whipp@helsinki.fi"},
     {name = "Saska Dönges", email = "saska.donges@helsinki.fi"},
@@ -40,13 +40,14 @@ classifiers = [
 dependencies = [
     "corner",
     "emcee",
-    "matplotlib",
+    "matplotlib>=3.6",
     "neighpy",
     "numpy",
     "pyyaml",
     "scipy",
     "scikit-learn",
     "tcages>=0.3",
+    "tqdm",
 ]
 
 [project.optional-dependencies]

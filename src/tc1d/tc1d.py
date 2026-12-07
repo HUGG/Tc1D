@@ -8,10 +8,12 @@ from matplotlib.gridspec import GridSpec
 import matplotlib.patches as patches
 import numpy as np
 from pathlib import Path
-from scipy.interpolate import interp1d, RectBivariateSpline
-from scipy.linalg import solve
+from scipy.interpolate import RectBivariateSpline
+from scipy.linalg import solve_banded
 import time
+import traceback
 import math
+from tqdm import tqdm
 from typing import Tuple
 import warnings
 
@@ -28,7 +30,7 @@ import emcee  # BG: For MCMC sampling
 from itertools import combinations
 from neighpy import NASearcher, NAAppraiser
 from scipy.spatial import Voronoi, voronoi_plot_2d
-import sys  # TODO: Could this be removed?
+import sys
 
 # Optional MPI support
 from tc1d._compat import HAS_MPI, COMM_WORLD, MPIPool
@@ -45,6 +47,27 @@ except ImportError:
 # Exceptions
 class UnstableSolutionError(Exception):
     pass
+
+
+# Error types that make an individual model fail. Batch runs and NA inversions
+# record these models as failed and continue with the next model.
+MODEL_ERRORS = (ValueError, UnstableSolutionError, tcages.TcagesError)
+
+
+# Screen output
+def vprint(params: dict, level: int, *args, **kwargs) -> None:
+    """Prints a message if the verbosity level is at least `level`.
+
+    Verbosity levels:
+    - -1: silent (used internally for batch and/or inverse models)
+    -  0: minimal output
+    -  1: standard output (default)
+    -  2: extended/debug output
+
+    Output is written using tqdm.write() to avoid breaking progress bars.
+    """
+    if params["verbose"] >= level:
+        tqdm.write(" ".join(str(arg) for arg in args), **kwargs)
 
 
 # Other classes
@@ -96,6 +119,47 @@ def deg2rad(value: float) -> float:
 
 def round_to_base(x: float, base: int = 50) -> float:
     return base * round(x / base)
+
+
+def linear_interpolator(x: np.ndarray, y: np.ndarray):
+    """Creates a linear interpolation function for y(x).
+
+    A faster replacement for scipy.interpolate.interp1d using np.interp. As with
+    interp1d, the data are copied and a ValueError is raised for values outside
+    the range of x.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Coordinates of the data points. Must be increasing.
+    y : numpy.ndarray
+        Values at the data points.
+
+    Returns
+    -------
+    function
+        Function that returns linearly interpolated values of y at x_new.
+    """
+    x = np.array(x, dtype=float)
+    y = np.array(y, dtype=float)
+    x_min = x[0]
+    x_max = x[-1]
+
+    def interpolate(x_new):
+        x_new = np.asarray(x_new, dtype=float)
+        if np.any(x_new < x_min):
+            raise ValueError(
+                f"A value ({np.min(x_new)}) in x_new is below the interpolation "
+                f"range's minimum value ({x_min})."
+            )
+        if np.any(x_new > x_max):
+            raise ValueError(
+                f"A value ({np.max(x_new)}) in x_new is above the interpolation "
+                f"range's maximum value ({x_max})."
+            )
+        return np.interp(x_new, x, y)
+
+    return interpolate
 
 
 # Define function for calculating effective uranium concentration
@@ -161,11 +225,15 @@ def echo_model_info(
         print(
             f"- Advective stability: {(adv_stab < adv_crit)} ({adv_stab:.3f} < {adv_crit:.4f})"
         )
+        combined_stab = 2.0 * cond_stab + abs(adv_stab)
+        print(
+            f"- Combined stability: {(combined_stab < 1.0)} (2 x {cond_stab:.3f} + {abs(adv_stab):.3f} = {combined_stab:.3f} < 1.0000)"
+        )
     print(f"- Basal boundary condition: {boundary_condition_types[bc_type]}")
 
     # Output erosion model
     ero_models = {
-        0: "Erosion model: Multi-stage erosion from YAML (ero_stages)",
+        0: "Multi-stage erosion from YAML (ero_stages)",
         1: "Constant",
         2: "Step-function",
         3: "Exponential decay",
@@ -193,6 +261,23 @@ def calculate_explicit_stability(
     cond_crit: float,
     adv_crit: float,
 ) -> Tuple[float, float]:
+    """Checks the stability of the explicit solution.
+
+    The conduction and advection terms are checked separately. The conduction
+    criterion uses the critical value for stability cond_crit with the stability
+    condition cond_stab = kappa * dt / dx**2 < cond_crit. For advection, the
+    advection criterion is checked using the critical value adv_crit with the condition
+    adv_stab = |vx| * dt / dx < adv_crit. With upwinding for advection, the combined
+    condition 2 * cond_stab + |adv_stab| < 1 must also be met, as the conduction and
+    advection terms together can make the solution unstable even if each is within its
+    own limit.
+
+    Raises an UnstableSolutionError if any of the conditions are not met. Returns
+    cond_stab and adv_stab otherwise.
+
+    In run_model(), the conditions are checked intiallly and again during the time
+    iterations if the velocity increases.
+    """
     # Check stability conditions
     kappa_crust = k_crust / (rho_crust * cp_crust)
     kappa_mantle = k_mantle / (rho_mantle * cp_mantle)
@@ -203,10 +288,18 @@ def calculate_explicit_stability(
         raise UnstableSolutionError(
             f"Heat conduction solution unstable: {cond_stab:.3f} > {cond_crit:.4f}. Decrease nx or dt."
         )
-    adv_stab = vx * dt / dx
+    adv_stab = abs(vx) * dt / dx
     if adv_stab >= adv_crit:
         raise UnstableSolutionError(
             f"Heat advection solution unstable: {adv_stab:.3f} > {adv_crit:.4f}. Decrease nx, dt, or vx."
+        )
+    # Combined conduction and advection stability condition
+    combined_stab = 2.0 * cond_stab + abs(adv_stab)
+    if combined_stab >= 1.0:
+        raise UnstableSolutionError(
+            f"Combined heat conduction and advection solution unstable: "
+            f"2 x {cond_stab:.3f} + {abs(adv_stab):.3f} = {combined_stab:.3f} > 1.0000. "
+            "Decrease nx, dt, or vx."
         )
 
     return cond_stab, adv_stab
@@ -263,11 +356,82 @@ def adiabat(alphav: float, temp: float, cp: float) -> float:
     return alphav * grav * temp / cp
 
 
+# Define widths for banded storage for matrix solver: (l, u) = (2, 1)
+# The one extra sub-diagonal is so the 2nd-order one-sided basal heat-flux condition (entries at nx-3, nx-2, nx-1)
+# still fits.
+_lower_band = 2
+_upper_band = 1
+
+
+def _define_interior_matrix_coefficients(
+    nx: int, dx: float, rho: np.ndarray, cp: np.ndarray, k: np.ndarray, vx: np.ndarray
+):
+    """Defines coefficients used in the matrix solver."""
+    rhocp_coeff = rho[1 : nx - 1] * cp[1 : nx - 1]
+    adv_coeff = rhocp_coeff * -vx[1 : nx - 1] / (2 * dx)  # (rho*cp*-vx)/(2dx)
+    leftk_coeff = k[0 : nx - 2] / dx**2  # k[ix-1]/dx^2
+    rightk_coeff = k[1 : nx - 1] / dx**2  # k[ix]/dx^2
+    return rhocp_coeff, adv_coeff, leftk_coeff, rightk_coeff
+
+
+def define_bc_rows(bc_type: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Defines the matrix coefficients for the boundary condition rows.
+
+    Parameters
+    ----------
+    bc_type : int
+        Basal boundary condition type (1 = constant temperature, 2 = constant heat flux).
+
+    Returns
+    -------
+    surface_row : numpy.ndarray
+        Coefficients for columns 0 and 1 of the first (surface) row.
+    basal_row : numpy.ndarray
+        Coefficients for columns nx-3, nx-2 and nx-1 of the last (basal) row.
+    """
+    # Constant surface temperature
+    surface_row = np.array([1.0, 0.0])
+    if bc_type == 1:
+        # Constant basal temperature
+        basal_row = np.array([0.0, 0.0, 1.0])
+    elif bc_type == 2:
+        # Constant basal heat flux (2nd-order one-sided difference)
+        basal_row = np.array([1.0, -4.0, 3.0])
+    else:
+        raise ValueError(f"Bad boundary condition type: {bc_type}. Must be 1 or 2.")
+    return surface_row, basal_row
+
+
+def _build_banded_array_with_bcs(
+    nx: int,
+    surface_row: np.ndarray,
+    basal_row: np.ndarray,
+    lower: np.ndarray,
+    diag: np.ndarray,
+    upper: np.ndarray,
+):
+    """Build the (4, nx) banded array, including the boundary condition rows."""
+    # Banded storage used by scipy.linalg.solve_banded:
+    # a[i, j] is stored in banded_array[_upper_band + i - j, j]
+    banded_array = np.zeros((_lower_band + _upper_band + 1, nx))
+    i = np.arange(1, nx - 1)
+    banded_array[_upper_band, i] = diag  # a[i, i]
+    banded_array[_upper_band - 1, i + 1] = upper  # a[i, i+1]
+    banded_array[_upper_band + 1, i - 1] = lower  # a[i, i-1]
+    # Surface row (row 0): a[0, 0], a[0, 1]
+    banded_array[_upper_band, 0] = surface_row[0]
+    banded_array[_upper_band - 1, 1] = surface_row[1]
+    # Basal row (row nx-1): a[nx-1, nx-3], a[nx-1, nx-2], a[nx-1, nx-1]
+    banded_array[_upper_band + _lower_band, nx - 3] = basal_row[0]
+    banded_array[_upper_band + 1, nx - 2] = basal_row[1]
+    banded_array[_upper_band, nx - 1] = basal_row[2]
+    return banded_array
+
+
 # Conductive steady-state heat transfer
 def temp_ss_implicit(
     nx: int,
     dx: float,
-    a_matrix: np.ndarray,
     b_vector: np.ndarray,
     temp_surf: float,
     temp_base: float,
@@ -278,23 +442,102 @@ def temp_ss_implicit(
     heat_prod: np.ndarray,
 ) -> np.ndarray:
     """Calculates a steady-state thermal solution."""
-    # Set B.C. values in the coefficient array and in the r.h.s. array
-    a_matrix[0, 0] = 1
+    # Set B.C. coefficients (constant surface and basal temperatures) and values
+    surface_row, basal_row = define_bc_rows(bc_type=1)
     b_vector[0] = temp_surf
-    a_matrix[nx - 1, nx - 1] = 1
     b_vector[nx - 1] = temp_base
 
-    # Matrix loop
-    for ix in range(1, nx - 1):
-        a_matrix[ix, ix - 1] = (-(rho[ix] * cp[ix] * -vx[ix]) / (2 * dx)) - k[
-            ix - 1
-        ] / dx**2
-        a_matrix[ix, ix] = k[ix] / dx**2 + k[ix - 1] / dx**2
-        a_matrix[ix, ix + 1] = (rho[ix] * cp[ix] * -vx[ix]) / (2 * dx) - k[ix] / dx**2
-        b_vector[ix] = heat_prod[ix]
+    # Assemble interior rows with array operations into banded storage
+    rhocp_coeff, adv_coeff, leftk_coeff, rightk_coeff = (
+        _define_interior_matrix_coefficients(nx, dx, rho, cp, k, vx)
+    )
+    banded_array = _build_banded_array_with_bcs(
+        nx,
+        surface_row,
+        basal_row,
+        -adv_coeff - leftk_coeff,
+        rightk_coeff + leftk_coeff,
+        adv_coeff - rightk_coeff,
+    )
+    b_vector[1 : nx - 1] = heat_prod[1 : nx - 1]
 
-    temp = solve(a_matrix, b_vector)
+    temp = solve_banded(
+        (_lower_band, _upper_band), banded_array, b_vector, check_finite=False
+    )
     return temp
+
+
+def find_lab_depth(
+    x: np.ndarray,
+    temp: np.ndarray,
+    temp_adiabat_nodes: np.ndarray,
+    moho_depth: float,
+) -> float:
+    """Finds the depth of the lithosphere-asthenosphere boundary (LAB).
+
+    The LAB depth is the shallowest depth in the mantle where the temperature
+    reaches the mantle adiabat and found using linear interpolation between the
+    nodes. The LAB depth will be set to the Moho depth if there is no lithospheric
+    mantle in the model. If the model temperature in the mantle does not
+    reach the adiabat, or the model does not include any mantle, the LAB is below
+    the base of the model and NaN is returned.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Depths of the nodes from the surface (m).
+    temp : numpy.ndarray
+        Temperatures at the nodes (°C).
+    temp_adiabat_nodes : numpy.ndarray
+        Mantle adiabat temperatures at the nodes (°C).
+    moho_depth : float
+        Depth of the Moho (m).
+
+    Returns
+    -------
+    lab_depth : float
+        Depth of the LAB (m), or NaN if the LAB is below the base of the model.
+    """
+    temp_diff = temp - temp_adiabat_nodes
+    above_adiabat = (temp_diff >= 0.0) & (x > moho_depth)
+    if not above_adiabat.any():
+        lab_depth = np.nan
+    else:
+        # Index of the shallowest mantle node at or above the adiabat
+        i = int(np.argmax(above_adiabat))
+        if i == 0 or temp_diff[i - 1] >= 0.0:
+            # No lithospheric mantle in model
+            lab_depth = moho_depth
+        else:
+            # Interpolate the depth where the temperature crosses the adiabat
+            lab_depth = x[i - 1] + (x[i] - x[i - 1]) * temp_diff[i - 1] / (
+                temp_diff[i - 1] - temp_diff[i]
+            )
+            # The LAB cannot be shallower than the Moho
+            lab_depth = max(lab_depth, moho_depth)
+    return lab_depth
+
+
+def format_lab_depth(lab_depth: float, max_depth: float) -> str:
+    """Returns the LAB depth as text for screen output.
+
+    Parameters
+    ----------
+    lab_depth : float
+        Depth of the LAB (m), or NaN if the LAB is below the base of the model.
+    max_depth : float
+        Depth of the base of the model (m).
+
+    Returns
+    -------
+    lab_text : str
+        LAB depth as text.
+    """
+    if np.isnan(lab_depth):
+        lab_text = f"below the base of the model (> {max_depth / kilo2base(1):.1f} km)"
+    else:
+        lab_text = f"{lab_depth / kilo2base(1):.1f} km"
+    return lab_text
 
 
 def update_materials(
@@ -314,13 +557,25 @@ def update_materials(
     heat_prod_decay_depth: float,
     heat_prod_mantle: float,
     heat_prod: np.ndarray,
+    alphav_crust: float,
+    alphav_mantle: float,
+    alphav: np.ndarray,
     temp_adiabat: np.ndarray,
+    temp_adiabat_nodes: np.ndarray,
     temp_prev: np.ndarray,
     k_a: float,
-    delaminated: bool,
-    removal_fraction: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-    """Updates arrays of material properties."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Updates arrays of material properties and finds the lithosphere-asthenosphere
+    (LAB) depth.
+
+    The LAB depth is the shallowest depth in the mantle where the temperature
+    reaches the asthenospheric adiabat (see find_lab_depth()). If the temperature at
+    the base of the model is the adiabat temperature, the LAB depth is the depth of
+    the base of the model. If the temperature does not reach the adiabat, the LAB is
+    below the base of the model and the LAB depth is NaN. The asthenospheric
+    conductivity (k_a) is only used when the mantle temperature is at or above the
+    adiabat.
+    """
     rho[:] = rho_crust
     rho[x > moho_depth] = rho_mantle
     cp[:] = cp_crust
@@ -328,20 +583,19 @@ def update_materials(
     k[:] = k_crust
     k[xstag > moho_depth] = k_mantle
 
-    interp_temp_prev = interp1d(x, temp_prev)
+    interp_temp_prev = linear_interpolator(x, temp_prev)
     temp_stag = interp_temp_prev(xstag)
-    k[temp_stag >= temp_adiabat] = k_a
-    if removal_fraction > 0.0 and delaminated:
-        lab_depth = xstag[temp_stag >= temp_adiabat].min()
-    else:
-        lab_depth = x.max()
+    k[(temp_stag >= temp_adiabat) & (xstag > moho_depth)] = k_a
+    lab_depth = find_lab_depth(x, temp_prev, temp_adiabat_nodes, moho_depth)
 
     heat_prod[:] = heat_prod_crust
     # Make exponential decay in heat production in crust, if enabled
     if heat_prod_decay_depth > 0.0:
         heat_prod *= np.exp(-x / heat_prod_decay_depth)
     heat_prod[x > moho_depth] = heat_prod_mantle
-    return rho, cp, k, heat_prod, lab_depth
+    alphav[:] = alphav_crust
+    alphav[x > moho_depth] = alphav_mantle
+    return rho, cp, k, heat_prod, alphav, lab_depth
 
 
 def init_ero_types(
@@ -396,7 +650,6 @@ def init_ero_types(
     return temp_prev, moho_depth, rho, cp, k, heat_prod, alphav
 
 
-# TODO: Add support for basal flux boundary condition
 def temp_transient_explicit(
     nx: int,
     dx: float,
@@ -420,38 +673,44 @@ def temp_transient_explicit(
         # Assign constant basal temperature
         temp_new[nx - 1] = temp_base
     elif bc_type == 2:
-        temp_new[nx - 1] = temp_prev[-1] + (2 * k[-1] * dt) / (
-            rho[-1] * cp[-1] * dx**2
-        ) * (temp_prev[-2] - temp_prev[-1] + (flux_base * dx) / k[-1])
+        # Assign constant basal heat flux using a ghost node below the base of the
+        # model with its temperature set using the basal heat flux
+        temp_ghost = temp_prev[-2] + 2 * flux_base * dx / k[-1]
+        # Use upwinding: for vx > 0 (upward motion) heat is advected from the ghost
+        # node below. Otherwise from the node above.
+        if vx[-1] > 0:
+            advection = vx[-1] * (temp_ghost - temp_prev[-1]) / dx
+        else:
+            advection = vx[-1] * (temp_prev[-1] - temp_prev[-2]) / dx
+        temp_new[nx - 1] = (
+            (1 / (rho[-1] * cp[-1]))
+            * k[-1]
+            * (temp_ghost - 2 * temp_prev[-1] + temp_prev[-2])
+            / dx**2
+            + heat_prod[-1] / (rho[-1] * cp[-1])
+            + advection
+        ) * dt + temp_prev[-1]
     else:
         raise ValueError(f"Bad boundary condition type: {bc_type}. Must be 1 or 2.")
 
-    # Calculate internal grid point temperatures
-    # Use upwinding
-    if vx[0] > 0:
-        for ix in range(1, nx - 1):
-            temp_new[ix] = (
-                (1 / (rho[ix] * cp[ix]))
-                * (
-                    k[ix] * (temp_prev[ix + 1] - temp_prev[ix])
-                    - k[ix - 1] * (temp_prev[ix] - temp_prev[ix - 1])
-                )
-                / dx**2
-                + heat_prod[ix] / (rho[ix] * cp[ix])
-                + vx[ix] * (temp_prev[ix] - temp_prev[ix - 1]) / (dx)
-            ) * dt + temp_prev[ix]
-    else:
-        for ix in range(1, nx - 1):
-            temp_new[ix] = (
-                (1 / (rho[ix] * cp[ix]))
-                * (
-                    k[ix] * (temp_prev[ix + 1] - temp_prev[ix])
-                    - k[ix - 1] * (temp_prev[ix] - temp_prev[ix - 1])
-                )
-                / dx**2
-                + heat_prod[ix] / (rho[ix] * cp[ix])
-                + vx[ix] * (temp_prev[ix + 1] - temp_prev[ix]) / (dx)
-            ) * dt + temp_prev[ix]
+    # Calculate internal grid point temperatures using array operations
+    temp_mid = temp_prev[1 : nx - 1]
+    rhocp = rho[1 : nx - 1] * cp[1 : nx - 1]
+    conduction = (
+        k[1 : nx - 1] * (temp_prev[2:nx] - temp_mid)
+        - k[0 : nx - 2] * (temp_mid - temp_prev[0 : nx - 2])
+    ) / dx**2
+    # Use upwinding at each node: vx > 0 is upward motion so heat is advected from the
+    # node below; vx <= 0 uses the node above
+    vx_mid = vx[1 : nx - 1]
+    advection = np.where(
+        vx_mid > 0,
+        vx_mid * (temp_prev[2:nx] - temp_mid) / dx,
+        vx_mid * (temp_mid - temp_prev[0 : nx - 2]) / dx,
+    )
+    temp_new[1 : nx - 1] = (
+        conduction / rhocp + heat_prod[1 : nx - 1] / rhocp + advection
+    ) * dt + temp_mid
 
     return temp_new
 
@@ -461,7 +720,8 @@ def temp_transient_implicit(
     nx: int,
     dx: float,
     dt: float,
-    a_matrix: np.ndarray,
+    surface_row: np.ndarray,
+    basal_row: np.ndarray,
     b_vector: np.ndarray,
     temp_prev: np.ndarray,
     vx: np.ndarray,
@@ -471,16 +731,25 @@ def temp_transient_implicit(
     heat_prod: np.ndarray,
 ) -> np.ndarray:
     """Calculates a transient implicit thermal solution."""
-    # Matrix loop
-    for ix in range(1, nx - 1):
-        a_matrix[ix, ix - 1] = (
-            -(rho[ix] * cp[ix] * -vx[ix]) / (2 * dx) - k[ix - 1] / dx**2
-        )
-        a_matrix[ix, ix] = (rho[ix] * cp[ix]) / dt + k[ix] / dx**2 + k[ix - 1] / dx**2
-        a_matrix[ix, ix + 1] = (rho[ix] * cp[ix] * -vx[ix]) / (2 * dx) - k[ix] / dx**2
-        b_vector[ix] = heat_prod[ix] + ((rho[ix] * cp[ix]) / dt) * temp_prev[ix]
+    # Assemble interior rows with array operations into banded storage
+    rhocp_coeff, adv_coeff, leftk_coeff, rightk_coeff = (
+        _define_interior_matrix_coefficients(nx, dx, rho, cp, k, vx)
+    )
+    banded_array = _build_banded_array_with_bcs(
+        nx,
+        surface_row,
+        basal_row,
+        -adv_coeff - leftk_coeff,
+        rhocp_coeff / dt + rightk_coeff + leftk_coeff,
+        adv_coeff - rightk_coeff,
+    )
+    b_vector[1 : nx - 1] = (
+        heat_prod[1 : nx - 1] + rhocp_coeff / dt * temp_prev[1 : nx - 1]
+    )
 
-    temp = solve(a_matrix, b_vector)
+    temp = solve_banded(
+        (_lower_band, _upper_band), banded_array, b_vector, check_finite=False
+    )
     return temp
 
 
@@ -489,7 +758,8 @@ def temp_transient_crank_nicolson(
     nx: int,
     dx: float,
     dt: float,
-    a_matrix: np.ndarray,
+    surface_row: np.ndarray,
+    basal_row: np.ndarray,
     b_vector: np.ndarray,
     temp_prev: np.ndarray,
     vx: np.ndarray,
@@ -498,27 +768,29 @@ def temp_transient_crank_nicolson(
     k: np.ndarray,
     heat_prod: np.ndarray,
 ) -> np.ndarray:
-    """Calculates a steady-state thermal solution."""
-    # Matrix loop
-    for ix in range(1, nx - 1):
-        a_matrix[ix, ix - 1] = -k[ix - 1] / dx**2 - (rho[ix] * cp[ix] * -vx[ix]) / (
-            2 * dx
-        )
-        a_matrix[ix, ix] = (
-            k[ix] / dx**2 + k[ix - 1] / dx**2 + (2 * rho[ix] * cp[ix]) / dt
-        )
-        a_matrix[ix, ix + 1] = -k[ix] / dx**2 + (rho[ix] * cp[ix] * -vx[ix]) / (2 * dx)
-        b_vector[ix] = (
-            (k[ix] / dx**2 - (rho[ix] * cp[ix] * -vx[ix]) / (2 * dx))
-            * temp_prev[ix + 1]
-            + (-k[ix] / dx**2 - k[ix - 1] / dx**2 + (2 * rho[ix] * cp[ix]) / dt)
-            * temp_prev[ix]
-            + (k[ix - 1] / dx**2 + (rho[ix] * cp[ix] * -vx[ix]) / (2 * dx))
-            * temp_prev[ix - 1]
-            + 2 * heat_prod[ix]
-        )
+    """Calculates a transient Crank-Nicolson thermal solution."""
+    # Assemble interior rows with array operations into banded storage
+    rhocp_coeff, adv_coeff, leftk_coeff, rightk_coeff = (
+        _define_interior_matrix_coefficients(nx, dx, rho, cp, k, vx)
+    )
+    banded_array = _build_banded_array_with_bcs(
+        nx,
+        surface_row,
+        basal_row,
+        -leftk_coeff - adv_coeff,
+        rightk_coeff + leftk_coeff + 2 * rhocp_coeff / dt,
+        -rightk_coeff + adv_coeff,
+    )
+    b_vector[1 : nx - 1] = (
+        (rightk_coeff - adv_coeff) * temp_prev[2:nx]
+        + (-rightk_coeff - leftk_coeff + 2 * rhocp_coeff / dt) * temp_prev[1 : nx - 1]
+        + (leftk_coeff + adv_coeff) * temp_prev[0 : nx - 2]
+        + 2 * heat_prod[1 : nx - 1]
+    )
 
-    temp = solve(a_matrix, b_vector)
+    temp = solve_banded(
+        (_lower_band, _upper_band), banded_array, b_vector, check_finite=False
+    )
     return temp
 
 
@@ -574,26 +846,38 @@ def he_ages(
     return result.ahe, result.ahe_corr, result.zhe, result.zhe_corr
 
 
-def ft_ages(time_ma, temp_history, write_track_lengths):
+def write_ft_length_file(filename, ftl_dist):
+    """Writes a fission-track track-length distribution to a file.
+
+    Parameters
+    ----------
+    filename : str or Path
+        Name of the file to write.
+    ftl_dist : numpy.ndarray
+        Track-length distribution with the track lengths (µm) in the first column
+        and the probability density (per µm) in the second column.
+    """
+    np.savetxt(
+        filename,
+        ftl_dist,
+        delimiter=",",
+        header="Track length (um),Probability",
+        comments="",
+        fmt=("%.2f", "%.8e"),
+    )
+
+
+def ft_ages(time_ma, temp_history):
     """Calculates AFT ages using tcages (ketch).
 
     Times are in Ma, starting with the present-day (youngest) point.
-    Returns the AFT age and mean track length, and optionally writes the
-    track-length distribution to ft_length.csv.
+    Returns the AFT age, mean track length and track-length distribution (track
+    lengths in µm and probability density per µm as columns).
     """
     result = tcages.aft_age(time_ma, temp_history, alo=16.3)
+    ftl_dist = np.column_stack([result.lengths, result.pdf])
 
-    if write_track_lengths:
-        np.savetxt(
-            "ft_length.csv",
-            np.column_stack([result.lengths, result.pdf]),
-            delimiter=",",
-            header="Track length (um),Probability",
-            comments="",
-            fmt=("%.2f", "%.8e"),
-        )
-
-    return float(result.age), float(result.mean_length)
+    return float(result.age), float(result.mean_length), ftl_dist
 
 
 def calculate_closure_temp(
@@ -614,53 +898,128 @@ def tt_hist_to_ma(time_history: np.ndarray) -> np.ndarray:
 
 def get_write_increment(params: dict, time_ma: np.ndarray) -> int:
     """Determines frequency for output in tt and ttd histories."""
-    if len(time_ma) > 1000.0:
-        write_increment = int(round(len(time_ma) / 100, 0))
-    elif len(time_ma) > 100.0:
-        write_increment = int(round(len(time_ma) / 10, 0))
+    # Number of time steps in the history (histories also include the initial state)
+    n_steps = len(time_ma) - 1
+    if n_steps > 1000.0:
+        write_increment = int(round(n_steps / 100, 0))
+    elif n_steps > 100.0:
+        write_increment = int(round(n_steps / 10, 0))
     else:
         write_increment = 2
     # Use highest possible density of points in thermal history for ero_types 4 and 5
     # Gradients are very high following thrust emplacement or tectonic exhumation
     if (params["ero_type"] == 4) or (params["ero_type"] == 5):
-        write_increment = len(time_ma) // 1000 + 1
+        write_increment = n_steps // 1000 + 1
 
     return write_increment
 
 
+def get_history_indices(n_points: int, write_increment: int) -> list:
+    """Returns the indices of the thermal history points to use for output and
+    age calculations, starting with the youngest point.
+
+    Every nth point is used based on the write_increment, and the oldest point is
+    always included so that the full history is covered.
+    """
+    indices = list(range(n_points - 1, -1, -write_increment))
+    if indices[-1] != 0:
+        indices.append(0)
+    return indices
+
+
+def get_pad_times(params: dict, time_ma: np.ndarray) -> np.ndarray:
+    """Returns the time points used to pad a thermal history.
+
+    If pad_time is greater than zero, time is added in 1 Myr increments to the oldest
+    point in the history, increasing the effective runtime by pad_time Myr. Thus, the
+    thermal history will start pad_time Myr before the thermal model starting time.
+    Only points older than the oldest point are used, and increments within 1 kyr of
+    the oldest point are skipped, as repeated time points cause the RDAAM calculation
+    to fail.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+    time_ma : numpy.ndarray
+        Times in the thermal history (Ma).
+
+    Returns
+    -------
+    pad_times : numpy.ndarray
+        Times of the padding points (Ma), youngest point first. Empty if pad_time
+        is zero.
+    """
+    if params["pad_time"] > 0.0:
+        oldest_time = time_ma.max()
+        # 1 Myr increments, skipping any increment within 1 kyr of pad_time
+        pad_offsets = np.arange(1.0, params["pad_time"], 1.0)
+        pad_offsets = pad_offsets[pad_offsets < params["pad_time"] - 1.0e-3]
+        # Last point at pad_time
+        pad_times = oldest_time + np.append(pad_offsets, params["pad_time"])
+    else:
+        pad_times = np.array([])
+    return pad_times
+
+
+def get_tt_path(
+    params: dict, time_ma: np.ndarray, temp_history: np.ndarray
+) -> tuple[list, list]:
+    """Returns the time-temperature path used for age predictions.
+
+    The path includes every nth point in the thermal history produced during the
+    simulation (see get_write_increment() and get_history_indices()), followed
+    by any time padding points using the temperature of the oldest point in the
+    recorded thermal history (see get_pad_times()).
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+    time_ma : numpy.ndarray
+        Times in the thermal history (Ma), oldest point first.
+    temp_history : numpy.ndarray
+        Temperatures in the thermal history (°C), oldest point first.
+
+    Returns
+    -------
+    time_path : list
+        Times in the time-temperature path (Ma), youngest point first.
+    temp_path : list
+        Temperatures in the time-temperature path (°C), youngest point first.
+    """
+    write_increment = get_write_increment(params, time_ma)
+    time_path = []
+    temp_path = []
+    for i in get_history_indices(len(time_ma), write_increment):
+        time_path.append(time_ma[i])
+        temp_path.append(temp_history[i])
+    for pad_time in get_pad_times(params, time_ma):
+        time_path.append(pad_time)
+        temp_path.append(temp_history[0])
+    return time_path, temp_path
+
+
 def save_tt_history(
-    params: dict, tt_filename: str, time_history: np.ndarray, temp_history: np.ndarray
+    params: dict, tt_filename: Path, time_history: np.ndarray, temp_history: np.ndarray
 ) -> None:
     "Writes a time-temperature history to a file."
     # Get time history in Ma
     time_ma = tt_hist_to_ma(time_history)
 
-    # Get time-temp history output increment
-    write_increment = get_write_increment(params, time_ma)
+    # Get time-temperature path (youngest point first), including any time padding
+    time_path, temp_path = get_tt_path(params, time_ma, temp_history)
 
     # Write time-temperature history file
     with open(tt_filename, "w") as csvfile:
         writer = csv.writer(csvfile, delimiter=",", lineterminator="\n")
-
-        # Write time-temperature history in reverse order!
-        for i in range(-1, -(len(time_ma) + 1), -write_increment):
-            writer.writerow([time_ma[i], temp_history[i]])
-
-        # Write fake times if time history padding is enabled
-        if params["pad_time"] > 0.0:
-            # Make array of pad times with 1.0 Myr time increments
-            pad_times = np.arange(
-                time_ma.max(),
-                time_ma.max() + params["pad_time"] + 0.1,
-                1.0,
-            )
-            for pad_time in pad_times:
-                writer.writerow([pad_time, temp_history[i]])
+        for time_point, temp_point in zip(time_path, temp_path):
+            writer.writerow([time_point, temp_point])
 
 
 def save_ttdp_history(
     params: dict,
-    ttdp_filename: str,
+    ttdp_filename: Path,
     time_history: np.ndarray,
     temp_history: np.ndarray,
     depth_history: np.ndarray,
@@ -678,7 +1037,7 @@ def save_ttdp_history(
         # Write header
         writer.writerow(["Time (Ma)", "Temperature (C)", "Depth (m)", "Pressure (MPa)"])
         # Write time-temperature history in reverse order!
-        for i in range(-1, -(len(time_ma) + 1), -write_increment):
+        for i in get_history_indices(len(time_ma), write_increment):
             writer.writerow(
                 [
                     time_ma[i],
@@ -686,6 +1045,85 @@ def save_ttdp_history(
                     depth_history[i],
                     pressure_history[i] * micro2base(1),
                 ]
+            )
+        # Write any time padding points using the values of the oldest point in the
+        # time-temperature-depth-pressure history
+        for pad_time in get_pad_times(params, time_ma):
+            writer.writerow(
+                [
+                    pad_time,
+                    temp_history[0],
+                    depth_history[0],
+                    pressure_history[0] * micro2base(1),
+                ]
+            )
+
+
+def get_file_prefix(params: dict) -> str:
+    """Returns the prefix for output filenames.
+
+    Output filenames start with the model ID for batch runs so that the files
+    for each model are not overwritten by the next model.
+    """
+    if params["batch_mode"]:
+        file_prefix = params["model_id"] + "-"
+    else:
+        file_prefix = ""
+    return file_prefix
+
+
+def get_file_suffix(surface_times_ma: np.ndarray, index: int) -> str:
+    """Returns the surface time suffix for past or depositional age output filenames.
+
+    When more than one particle is tracked (past ages or depositional ages),
+    filenames end with the time the particle reaches the surface (e.g., "_10.0Ma")
+    so that the files for each particle are not overwritten.
+    """
+    if len(surface_times_ma) == 1:
+        file_suffix = ""
+    else:
+        file_suffix = f"_{surface_times_ma[index]}Ma"
+    return file_suffix
+
+
+def write_thermal_histories(
+    params: dict,
+    output_dir: Path,
+    surface_times_ma: np.ndarray,
+    time_hists: list,
+    temp_hists: list,
+    depth_hists: list,
+    pressure_hists: list,
+    write_tt_history: bool,
+    write_ttdp_history: bool,
+) -> None:
+    """Writes tT and/or tTdp histories for each tracked particle to output_dir."""
+    if not (write_tt_history or write_ttdp_history):
+        return
+
+    file_prefix = get_file_prefix(params)
+
+    for i in range(len(surface_times_ma)):
+        # Add the surface time to filenames when tracking more than one particle
+        file_age_text = get_file_suffix(surface_times_ma, i)
+
+        if write_tt_history:
+            tt_filename = file_prefix + "time_temp_hist" + file_age_text + ".csv"
+            save_tt_history(
+                params, output_dir / tt_filename, time_hists[i], temp_hists[i]
+            )
+
+        if write_ttdp_history:
+            ttdp_filename = (
+                file_prefix + "time_temp_depth_pressure_hist" + file_age_text + ".csv"
+            )
+            save_ttdp_history(
+                params,
+                output_dir / ttdp_filename,
+                time_hists[i],
+                temp_hists[i],
+                depth_hists[i],
+                pressure_hists[i],
             )
 
 
@@ -695,14 +1133,13 @@ def calculate_ages_and_tcs(
     temp_history,
     depth_history,
     pressure_history,
-    write_tt_history,
-    tt_filename,
-    write_ttdp_history,
-    ttdp_filename,
-    write_track_lengths,
 ):
-    """Calculates thermochronometer ages and closure temperatures"""
-    if params["debug"]:
+    """Calculates thermochronometer ages and closure temperatures.
+
+    Also returns the mean track length and track-length distribution for the
+    AFT age model used (see ft_ages()).
+    """
+    if params["verbose"] >= 2:
         print("")
         print(
             f"Calculating ages and closure temperatures for {len(time_history)} thermal history points."
@@ -715,55 +1152,43 @@ def calculate_ages_and_tcs(
     # Get time history in Ma
     time_ma = tt_hist_to_ma(time_history)
 
+    # Create time-temperature history for MadTrax (oldest point first), adding
+    # any time padding points with the temperature of the oldest point
+    pad_times = np.flip(get_pad_times(params, time_ma))
+    madtrax_time = np.concatenate([pad_times, time_ma])
+    madtrax_temp = np.concatenate(
+        [np.full(len(pad_times), temp_history[0]), temp_history]
+    )
+
     # Calculate AFT age using MadTrax
     if params["madtrax_aft"]:
-        aft_age, _, _, _ = madtrax_apatite(
-            time_ma, temp_history, len(time_ma), 1, params["madtrax_aft_kinetic_model"]
+        aft_age_yr, aft_ftld, aft_mean_ftl, _ = madtrax_apatite(
+            madtrax_time,
+            madtrax_temp,
+            len(madtrax_time),
+            1,
+            params["madtrax_aft_kinetic_model"],
         )
+        # MadTrax returns the AFT age in years, so convert it to Ma
+        aft_age = aft_age_yr / 1.0e6
+        # MadTrax track-length distribution is in percent for 1-µm bins, so the
+        # bin centers are 0.5-16.5 µm and the probability density (per µm) is the
+        # percentage divided by 100
+        ftl_bin_centers = np.arange(len(aft_ftld)) + 0.5
+        aft_ftl_dist = np.column_stack([ftl_bin_centers, aft_ftld / 100.0])
 
     # Calculate ZFT age using MadTrax
     # FIXME: out_flag temporarily set to zero!
     zft_age, _, _, _ = madtrax_zircon(
-        time_ma, temp_history, params["madtrax_zft_kinetic_model"], 0
+        madtrax_time, madtrax_temp, params["madtrax_zft_kinetic_model"], 0
     )
 
-    # Write time-temperature history to file, if requested
-    if write_tt_history:
-        save_tt_history(params, tt_filename, time_history, temp_history)
-
-    # Write pressure-time-temperature-depth history to file, if requested
-    if write_ttdp_history:
-        save_ttdp_history(
-            params,
-            ttdp_filename,
-            time_history,
-            temp_history,
-            depth_history,
-            pressure_history,
-        )
-
     # Extract time-temperature path for age calculations (youngest point first)
-    time_ma = tt_hist_to_ma(time_history)
-    write_increment = get_write_increment(params, time_ma)
-    ti_hist = []
-    te_hist = []
-
-    for i in range(len(time_ma) - 1, -1, -write_increment):
-        ti_hist.append(time_ma[i])
-        te_hist.append(temp_history[i])
-    if params["pad_time"] > 0.0:
-        pad_times = np.arange(
-            time_ma.max(), time_ma.max() + params["pad_time"] + 0.1, 1.0
-        )
-        # Only add padding points older than the oldest point in the path, as
-        # repeated time points cause the RDAAM calculation to fail
-        for pad_time in pad_times[pad_times > ti_hist[-1]]:
-            ti_hist.append(pad_time)
-            te_hist.append(temp_history[i])
+    time_hist, temp_hist = get_tt_path(params, time_ma, temp_history)
 
     ahe_age, corr_ahe_age, zhe_age, corr_zhe_age = he_ages(
-        ti_hist,
-        te_hist,
+        time_hist,
+        temp_hist,
         ap_rad=params["ap_rad"],
         ap_uranium=params["ap_uranium"],
         ap_thorium=params["ap_thorium"],
@@ -773,7 +1198,7 @@ def calculate_ages_and_tcs(
     )
 
     if params["ketch_aft"]:
-        aft_age, aft_mean_ftl = ft_ages(ti_hist, te_hist, write_track_lengths)
+        aft_age, aft_mean_ftl, aft_ftl_dist = ft_ages(time_hist, temp_hist)
 
     # Find effective closure temperatures
     ahe_temp = calculate_closure_temp(
@@ -797,6 +1222,7 @@ def calculate_ages_and_tcs(
         zhe_temp,
         zft_age,
         zft_temp,
+        aft_ftl_dist,
     )
 
 
@@ -1437,7 +1863,7 @@ def calculate_erosion_rate(
     fw_reference_frame : Boolean
         Reference frame for erosion_type 7.
     mantle_velocity : numeric
-        Velocity for mantle movement in fixed-Moho models (mm/yr)
+        Velocity for mantle movement in crustal uplift models (mm/yr)
 
     Returns
     -------
@@ -1456,7 +1882,7 @@ def calculate_erosion_rate(
 
     # BG: Normalize ero_type to a scalar int (CLI stores lists; YAML may also store lists).
     ero_type = (
-        params["ero_type"][0]
+        int(params["ero_type"][0])
         if isinstance(params.get("ero_type", None), (list, tuple, np.ndarray))
         else int(params["ero_type"])
     )
@@ -1548,22 +1974,21 @@ def calculate_erosion_rate(
 
     # Constant erosion rate
     # Convert to inputting rate directly?
-    elif params["ero_type"] == 1:
+    elif ero_type == 1:
         vx_array[:] = kilo2base(params["ero_option1"]) / t_total
         vx_surf = vx_array[0]
-        vx_max = vx_surf
+        vx_max = abs(vx_surf)
 
     # BG: Extended step-function erosion model to support multiple intervals
     # Collect erosion thicknesses (odd options) and transition times (even options)
     # TODO: Can this be simplified?
-    elif params["ero_type"] == 2:
+    elif ero_type == 2:
         thicknesses = []
         transition_times_sec = []
-        total_time_Myr = (
-            params["t_total"]
-            if isinstance(params["t_total"], float)
-            else params["t_total"][0]
-        )
+        if isinstance(params["t_total"], (list, tuple, np.ndarray)):
+            total_time_Myr = float(params["t_total"][0])
+        else:
+            total_time_Myr = float(params["t_total"])
         # Ensure total_time_Myr is in Myr (params["t_total"] is likely already in Myr here)
         for opt_idx in range(1, 11, 2):  # Check ero_option1,3,5,7,9
             thick = params.get(f"ero_option{opt_idx}", 0.0)
@@ -1608,7 +2033,7 @@ def calculate_erosion_rate(
 
     # Exponential erosion rate decay with a set characteristic time
     # Convert to inputting rate directly?
-    elif params["ero_type"] == 3:
+    elif ero_type == 3:
         erosion_magnitude = kilo2base(params["ero_option1"])
         decay_time = myr2sec(params["ero_option2"])
         ero_start = myr2sec(params["ero_option3"])
@@ -1621,10 +2046,10 @@ def calculate_erosion_rate(
         else:
             vx_array[:] = max_rate * np.exp(-(current_time - ero_start) / decay_time)
         vx_surf = vx_array[0]
-        vx_max = max_rate
+        vx_max = abs(max_rate)
 
     # Emplacement and erosional removal of a thrust sheet
-    elif params["ero_type"] == 4:
+    elif ero_type == 4:
         # Calculate erosion magnitude
         erosion_magnitude = kilo2base(params["ero_option1"] + params["ero_option2"])
         ero_start = myr2sec(params["ero_option4"])
@@ -1633,10 +2058,10 @@ def calculate_erosion_rate(
         else:
             vx_array[:] = erosion_magnitude / (t_total - ero_start)
         vx_surf = vx_array[0]
-        vx_max = erosion_magnitude / (t_total - ero_start)
+        vx_max = abs(erosion_magnitude / (t_total - ero_start))
 
     # Emplacement and erosional removal of a thrust sheet
-    elif params["ero_type"] == 5:
+    elif ero_type == 5:
         # Calculate erosion magnitude
         erosion_magnitude = kilo2base(params["ero_option2"])
         ero_start = myr2sec(params["ero_option4"])
@@ -1645,10 +2070,10 @@ def calculate_erosion_rate(
         else:
             vx_array[:] = erosion_magnitude / (t_total - ero_start)
         vx_surf = vx_array[0]
-        vx_max = erosion_magnitude / (t_total - ero_start)
+        vx_max = abs(erosion_magnitude / (t_total - ero_start))
 
     # Linear change in erosion rate from a starting rate/time until an ending time
-    elif params["ero_type"] == 6:
+    elif ero_type == 6:
         init_rate = mmyr2ms(params["ero_option1"])
         rate_change_start = myr2sec(params["ero_option2"])
         final_rate = mmyr2ms(params["ero_option3"])
@@ -1665,10 +2090,10 @@ def calculate_erosion_rate(
         else:
             vx_array[:] = final_rate
         vx_surf = vx_array[0]
-        vx_max = max(init_rate, final_rate)
+        vx_max = max(abs(init_rate), abs(final_rate))
 
     # Convergent / extensional tectonic model
-    elif params["ero_type"] == 7:
+    elif ero_type == 7:
         init_rate = mmyr2ms(params["ero_option5"])
         rate_change_time1 = myr2sec(params["ero_option6"])
         final_rate = mmyr2ms(params["ero_option7"])
@@ -1916,16 +2341,15 @@ def calculate_exhumation_magnitude(
     return magnitude, fw_ref_frame
 
 
-def calculate_pressure(density, dx, g=9.81):
+def calculate_pressure(density: np.ndarray, dx: float, g=9.81):
     """Calculates lithostatic pressure"""
     pressure = np.zeros(len(density))
-    for i in range(1, len(density)):
-        pressure[i] = pressure[i - 1] + density[i] * g * dx
+    pressure[1:] = np.cumsum(density[1:] * g * dx)
 
     return pressure
 
 
-def update_density(rho, alphav, temperature):
+def update_density(rho: np.ndarray, alphav: np.ndarray, temperature: np.ndarray):
     """Calculates density including thermal expansion"""
     rho_prime = -rho * alphav * temperature
     updated_rho = rho + rho_prime
@@ -1937,15 +2361,16 @@ def calculate_isostatic_elevation(
     density, x, dx, moho_depth, astheno_density, max_depth
 ):
     """Calculates elevation of surface due to isostasy"""
-    new_mass = 0.0
-    for i in range(len(density) - 1):
-        incremental_density = density[i]
-        # Blend materials when the Moho lies between two nodes
-        if x[i] <= moho_depth < x[i + 1]:
-            crust_frac = (moho_depth - x[i]) / dx
-            mantle_frac = 1.0 - crust_frac
-            incremental_density = crust_frac * density[i] + mantle_frac * density[i + 1]
-        new_mass += incremental_density * dx
+    incremental_density = density[:-1].copy()
+    # Blend materials when the Moho lies between two nodes
+    blend = (x[:-1] <= moho_depth) & (moho_depth < x[1:])
+    if blend.any():
+        crust_frac = (moho_depth - x[:-1][blend]) / dx
+        mantle_frac = 1.0 - crust_frac
+        incremental_density[blend] = (
+            crust_frac * density[:-1][blend] + mantle_frac * density[1:][blend]
+        )
+    new_mass = incremental_density.sum() * dx
 
     height = new_mass / astheno_density
     elevation = max_depth - height
@@ -2091,8 +2516,23 @@ def read_age_data_file(file, params):
         A list containing the depositional age data.
     """
     # Read in data file and create nested lists of values
-    with open(file, "r") as file:
-        data = file.read().splitlines()
+    with open(file, "r") as f:
+        # Skip blank lines (e.g., a blank line at the end of the file), keeping the
+        # line numbers in the file for warning/error messages
+        lines = f.read().splitlines()
+        data = []
+        line_numbers = []
+        for n, line in enumerate(lines, start=1):
+            if line.strip():
+                data.append(line)
+                line_numbers.append(n)
+
+        # The first line is the header, followed by one line for each age
+        if len(data) < 2:
+            raise ValueError(
+                f"No measured ages found in age data file '{file}'. The file should "
+                "contain a header line followed by one line for each age."
+            )
 
         # Create NumPy arrays for file data
         data_len = len(data) - 1
@@ -2112,7 +2552,10 @@ def read_age_data_file(file, params):
             # Ensure the correct number of items are on each line
             line_items = 7
             if len(data[i]) != line_items:
-                raise ValueError(f"Each line should contain {line_items} values.")
+                raise ValueError(
+                    f"Each line should contain {line_items} values, but age data "
+                    f"file line {line_numbers[i]} contains {len(data[i])}."
+                )
             # Strip whitespace
             data[i] = [line.strip() for line in data[i]]
             # Append measured age data to lists, starting with age type
@@ -2125,9 +2568,10 @@ def read_age_data_file(file, params):
             elif data[i][0].lower() == "zft":
                 age_type[np_index] = "ZFT"
             else:
-                warnings.warn(
-                    f"Unsupported age type ({data[i][0].lower()}) on age data file line {i + 1}.",
-                    stacklevel=2,
+                raise ValueError(
+                    f"Unsupported age type ({data[i][0]}) on age data file line "
+                    f"{line_numbers[i]}. Supported age types are AHe, AFT, ZHe, "
+                    "and ZFT."
                 )
             age[np_index] = float(data[i][1])
             uncertainty[np_index] = float(data[i][2])
@@ -2142,7 +2586,7 @@ def read_age_data_file(file, params):
                     th[np_index] = 0.0
                 else:
                     warnings.warn(
-                        f"No eU value provided for observed {data[i][0]} age on data file line {i + 1}.",
+                        f"No eU value provided for observed {data[i][0]} age on data file line {line_numbers[i]}.",
                         stacklevel=2,
                     )
                     if data[i][0].lower() == "ahe":
@@ -2151,23 +2595,27 @@ def read_age_data_file(file, params):
                     elif data[i][0].lower() == "zhe":
                         u[np_index] = float(params["zr_uranium"])
                         th[np_index] = float(params["zr_thorium"])
-                    print(
-                        f"         Using default U ({u[np_index]:.1f} ppm) and Th ({th[np_index]:.1f} ppm) values."
+                    vprint(
+                        params,
+                        1,
+                        f"         Using default U ({u[np_index]:.1f} ppm) and Th ({th[np_index]:.1f} ppm) values.",
                     )
                 # Append radius value if it exists, use default if missing (keeps list lengths consistent)
                 if len(data[i][4]) > 0:
                     radius[np_index] = float(data[i][4])
                 else:
                     warnings.warn(
-                        f"No grain radius value provided for observed {data[i][0]} age on data file line {i + 1}.",
+                        f"No grain radius value provided for observed {data[i][0]} age on data file line {line_numbers[i]}.",
                         stacklevel=2,
                     )
                     if data[i][0].lower() == "ahe":
                         radius[np_index] = float(params["ap_rad"])
                     elif data[i][0].lower() == "zhe":
                         radius[np_index] = float(params["zr_rad"])
-                    print(
-                        f"         Using default radius ({radius[np_index]:.1f} um) value."
+                    vprint(
+                        params,
+                        1,
+                        f"         Using default radius ({radius[np_index]:.1f} um) value.",
                     )
             # Append sample ID to list
             if len(data[i][5]) > 0:
@@ -2182,7 +2630,7 @@ def read_age_data_file(file, params):
 
         # Sort arrays in reverse order using depositional ages (if there are nonzero depo ages)
         # TODO: Make this a function?
-        if depo_age.any() > 0.0:
+        if (depo_age > 0.0).any():
             rev_depo_indices = np.argsort(depo_age)[::-1]
             age_type = age_type[rev_depo_indices]
             age = age[rev_depo_indices]
@@ -2230,6 +2678,12 @@ def calculate_misfit(
     -------
     misfit : float
         Calculated misfit value.
+
+    Raises
+    ------
+    ValueError
+        If misfit type 2 is used with too few ages for the number of model
+        parameters (the number of ages must be greater than num_params + 1).
     """
     # Caclulate general misfit, modify for types 1 and 2 as needed
     misfit = ((predicted_ages - measured_ages) ** 2 / measured_stdev**2).sum()
@@ -2238,7 +2692,13 @@ def calculate_misfit(
         misfit = np.sqrt(misfit) / len(predicted_ages)
 
     if misfit_type == 2:
-        misfit = misfit / (len(predicted_ages) - num_params - 1)
+        degrees_of_freedom = len(predicted_ages) - num_params - 1
+        if degrees_of_freedom <= 0:
+            raise ValueError(
+                f"Misfit type 2 requires more measured ages ({len(predicted_ages)}) "
+                f"than the number of model parameters plus one ({num_params + 1})."
+            )
+        misfit = misfit / degrees_of_freedom
 
     return misfit
 
@@ -2248,6 +2708,7 @@ def init_params(
     echo_info=True,
     echo_thermal_info=True,
     echo_ages=True,
+    verbose=1,
     debug=False,
     run_type="forward",
     length=125.0,
@@ -2362,8 +2823,6 @@ def init_params(
     write_ttdp_history=False,
     write_ft_lengths=False,
     save_plots=False,
-    read_temps=False,
-    compare_temps=False,
 ):
     """
     Define the model parameters.
@@ -2371,15 +2830,18 @@ def init_params(
     Parameters
     ----------
     echo_inputs : bool, default=False
-        Print input values to the screen.
+        Print the model input values to the screen before running the model(s)
+        (for verbose >= 1).
     echo_info : bool, default=True
         Print basic model info to the screen.
     echo_thermal_info : bool, default=True
         Print thermal model info to the screen.
     echo_ages : bool, default=True
         Print calculated thermochronometer age(s) to the screen.
+    verbose : int, default=1
+        Screen output level: 0 = minimal, 1 = standard, 2 = extended/debug.
     debug : bool, default=False
-        Enable debug output.
+        Enable debug output. Equivalent to verbose=2.
     run_type : str, default="forward"
         Define type of run: forward, batch, na, or mcmc.
     length : float or int, default=125.0
@@ -2393,7 +2855,8 @@ def init_params(
     init_moho_depth : float or int, default=50.0
         Initial depth of Moho in km.
     crustal_uplift : bool, default=False
-        Uplift only the crust in the thermal model.
+        Uplift only the crust in the thermal model. The mantle moves with
+        mantle_velocity, and the Moho moves with the crust unless fixed_moho is set.
     fixed_moho : bool, default=False
         Prevent changes in Moho depth (e.g., due to erosion).
     removal_fraction : float or int, default=0.0
@@ -2473,19 +2936,21 @@ def init_params(
     ero_option8 : float or int, default=0.0
         Erosion model option 8 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
     ero_option9 : float or int, default=0.0
-        Erosion model option 8 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
+        Erosion model option 9 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
     ero_option10 : float or int, default=0.0
-        Erosion model option 8 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
+        Erosion model option 10 (see https://tc1d.readthedocs.io/en/latest/erosion-models.html).
     ero_stages : list of dict, default=None
         Erosion stages from YAML input file for ero_type 0
     mantle_velocity : float or int, default=0.0
-        Velocity for mantle movement in fixed-Moho models (mm/yr)
+        Velocity for mantle movement in crustal uplift models (mm/yr)
     calc_ages : bool, default=True
         Enable calculation of thermochronometer ages.
     ketch_aft : bool, default=True
-        Use the Ketcham et al. (1999) model for predicting FT ages.
+        Use the Ketcham et al. (1999) model for predicting FT ages. Ignored
+        (set to False) if madtrax_aft is True.
     madtrax_aft : bool, default=False
-        Use the MadTrax algorithm for predicting apatite FT ages.
+        Use the MadTrax algorithm instead of the Ketcham model for predicting
+        apatite fission-track ages.
     madtrax_aft_kinetic_model : int, default=1
         Kinetic model to use for AFT age prediction with MadTrax (see https://tc1d.readthedocs.io).
     madtrax_zft_kinetic_model : int, default=1
@@ -2506,6 +2971,8 @@ def init_params(
         Additional time added at starting temperature in t-T history in Myr.
     past_age_increment : float or int, default=0.0
         Time increment in past (in Myr) at which ages should be calculated. Works only if greater than 0.0.
+        Ages are calculated for samples reaching the surface at 0 Ma and every
+        past_age_increment prior to that, back to the start of the model.
     obs_ahe : list of float or int, default=[]
         Measured apatite (U-Th)/He age(s) in Ma.
     obs_ahe_stdev : list of float or int, default=[]
@@ -2582,16 +3049,20 @@ def init_params(
         Write apatite fission track-length distribution to a file.
     save_plots : bool, default=False
         Save plots to a file.
-    read_temps : bool, default=False
-        Read temperatures from a file.
-    compare_temps : bool, default=False
-        Compare model temperatures to those from a file.
 
     Returns
     -------
     params : dict
         Dictionary of model parameter values.
     """
+    # Check verbosity level
+    if verbose not in (0, 1, 2):
+        raise ValueError(f"Bad verbose value: {verbose}. Must be 0, 1, or 2.")
+
+    # Ensure verbose level is 2 if debug flag is set
+    if debug:
+        verbose = 2
+
     params = {
         "cmd_line_call": False,
         "echo_inputs": echo_inputs,
@@ -2612,17 +3083,15 @@ def init_params(
         "invert_tt_plot": invert_tt_plot,
         "watch_it_exhume": watch_it_exhume,
         "run_type": run_type,
-        # Batch mode defaults to false and will set itself true if batch parameters exist
+        # Internal flags, set by prep_model() based on run_type (see set_run_flags())
         "batch_mode": False,
-        # Inverse mode not supported when called as a function
         "inverse_mode": False,
+        # End internal flags
         "mantle_adiabat": mantle_adiabat,
         "solution_type": solution_type,
-        "read_temps": read_temps,
-        "compare_temps": compare_temps,
         "write_temps": write_temps,
         "write_age_output": write_age_output,
-        "debug": debug,
+        "verbose": verbose,
         "madtrax_aft": madtrax_aft,
         "madtrax_aft_kinetic_model": madtrax_aft_kinetic_model,
         "madtrax_zft_kinetic_model": madtrax_zft_kinetic_model,
@@ -2730,8 +3199,272 @@ def create_output_directory(wd, dir=""):
     return newdir
 
 
+# This is the list of parameters that can have more than one value in batch runs,
+# but cannot be inverted in NA and MCMC inversions. These are not able to be used
+# for inversion because they define the model design and/or numerical solution,
+# or the grain properties used for the predicted ages (which would be overridden
+# by values from an age data file).
+BATCH_ONLY_PARAMS = [
+    "max_depth",
+    "nx",
+    "t_total",
+    "dt",
+    "solution_type",
+    "bc_type",
+    "ap_rad",
+    "ap_uranium",
+    "ap_thorium",
+    "zr_rad",
+    "zr_uranium",
+    "zr_thorium",
+]
+
+# Parameters that must have a single value for all run types, including the reason
+# for this status
+SINGLE_VALUE_PARAMS = {
+    "ero_type": (
+        "the erosion model options (ero_option1 to ero_option10) have different "
+        "meanings for each erosion model type"
+    ),
+}
+
+# Names of the parameters in tc1d-cli and YAML input files that differ from the
+# names used internally
+INPUT_PARAM_NAMES = {"max_depth": "length", "t_total": "time"}
+
+
+def _input_names(keys: list) -> str:
+    """Returns the input names of the given parameters as a comma-separated list."""
+    return ", ".join(INPUT_PARAM_NAMES.get(key, key) for key in keys)
+
+
+def check_run_type(params: dict, batch_params: dict) -> None:
+    """Checks that the run type is consistent with the model parameter values.
+
+    - all run types: the parameters in SINGLE_VALUE_PARAMS (ero_type) must have
+      only one value
+    - forward: all parameters must have a single value
+    - batch: at least one parameter must have more than one value
+    - na/mcmc: (1) at least one parameter range must be given to invert, (2) each
+      range must have two values (minimum and maximum), (3) the parameters in
+      BATCH_ONLY_PARAMS cannot be inverted, and (4) ages must be calculated and at
+      least one measured age must be provided.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+    batch_params : dict
+        Dictionary of parameters that can have multiple values (as lists).
+
+    Raises
+    ------
+    ValueError
+        If the run type is not valid or does not match the parameter values, or
+        if the age data file contents cannot be read for an inversion.
+    FileNotFoundError
+        If the age data file for an inversion does not exist.
+    """
+    run_type = params["run_type"].lower()
+    run_types = ["forward", "batch", "na", "mcmc"]
+    if run_type not in run_types:
+        raise ValueError(
+            f"Invalid run type: {params['run_type']}. Must be one of {run_types}."
+        )
+
+    # Find parameters with more than one value
+    multi_value_params = [key for key, value in batch_params.items() if len(value) > 1]
+
+    # Some parameters must have a single value for all run types
+    for key in multi_value_params:
+        if key in SINGLE_VALUE_PARAMS:
+            raise ValueError(
+                f"Only one value can be given for {_input_names([key])}, as "
+                f"{SINGLE_VALUE_PARAMS[key]}, but {len(batch_params[key])} values "
+                "were given."
+            )
+
+    if run_type == "forward" and len(multi_value_params) > 0:
+        raise ValueError(
+            "Run type 'forward' requires a single value for each parameter but "
+            f"multiple values were given for: {_input_names(multi_value_params)}. "
+            "Use run type 'batch' to run a model for each combination of a list of values."
+        )
+
+    if run_type == "batch" and len(multi_value_params) == 0:
+        raise ValueError(
+            "Run type 'batch' requires more than one value for at least one parameter. "
+            "Use run type 'forward' to run a single model."
+        )
+
+    if run_type in ["na", "mcmc"]:
+        # Some parameters can only have more than one value in batch runs
+        batch_only = [key for key in multi_value_params if key in BATCH_ONLY_PARAMS]
+        if len(batch_only) > 0:
+            raise ValueError(
+                f"Run type '{run_type}' cannot invert for {_input_names(batch_only)}. "
+                "Parameters that define the model design, numerical solution, or "
+                "the grain properties for the predicted ages "
+                f"({_input_names(BATCH_ONLY_PARAMS)}), can only be given more than "
+                "one value in batch runs (run type 'batch')."
+            )
+
+        # Parameter ranges must be given as [minimum, maximum]
+        for key in multi_value_params:
+            if len(batch_params[key]) != 2:
+                raise ValueError(
+                    f"Run type '{run_type}' requires two parameter values in a range "
+                    f"(minimum and maximum), but {_input_names([key])} has "
+                    f"{len(batch_params[key])} values."
+                )
+
+        # Erosion stage ranges for ero_type 0 can also be inverted
+        ero_type = params["ero_type"]
+        if isinstance(ero_type, (list, tuple)):
+            ero_type = ero_type[0]
+        stage_ranges = {}
+        if int(ero_type) == 0:
+            template = params.get("ero_stages_template", None)
+            stage_ranges.update(_collect_ero_stage_duration_bounds(template))
+            stage_ranges.update(_collect_ero_stage_param_bounds(template))
+
+        if len(multi_value_params) == 0 and len(stage_ranges) == 0:
+            raise ValueError(
+                f"Run type '{run_type}' requires at least one parameter range to "
+                "run an inversion. This should be given as two values (minimum and maximum)."
+            )
+
+        # Inversions must compare predicted and measured ages
+        if not params["calc_ages"]:
+            raise ValueError(
+                f"Run type '{run_type}' requires thermochronometer ages to be "
+                "calculated, but age calculation is not enabled (calc_ages is False)."
+            )
+        obs_keys = ["obs_ahe", "obs_aft", "obs_zhe", "obs_zft"]
+        has_obs_ages = any(len(params[key]) > 0 for key in obs_keys)
+        if not (has_obs_ages or len(params["obs_age_file"]) > 0):
+            raise ValueError(
+                f"Run type '{run_type}' requires measured ages to calculate a misfit. "
+                "Provide an age data file (obs_age_file) or measured ages and their "
+                "standard deviations (e.g., obs_ahe and obs_ahe_stdev)."
+            )
+
+        # Read the age data file once to find any problems with it (e.g., no ages)
+        # before the inversion starts, rather than having every model fail.
+        # Warnings and screen output are given when the models are run.
+        if len(params["obs_age_file"]) > 0:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                read_age_data_file(params["obs_age_file"], {**params, "verbose": -1})
+
+
+def set_run_flags(params: dict) -> None:
+    """Sets the internal run flags based on the run type.
+
+    - batch_mode will be True when more than one model will be run (batch, NA, or MCMC)
+    - inverse_mode will be True when the models are part of an inversion (NA or MCMC)
+
+    Every inversion is also a batch run so inverse_mode = True always sets
+    batch_mode = True.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+    """
+    run_type = params["run_type"].lower()
+    params["batch_mode"] = run_type in ["batch", "na", "mcmc"]
+    params["inverse_mode"] = run_type in ["na", "mcmc"]
+
+
+def set_aft_model(params: dict) -> None:
+    """Selects the model used to predict apatite fission-track (AFT) ages.
+
+    Only one AFT model can be used at a time. MadTrax is used when madtrax_aft
+    is True, otherwise the Ketcham model is used. ketch_aft is set to False
+    when MadTrax is selected.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+
+    Raises
+    ------
+    ValueError
+        If ages are calculated and both ketch_aft and madtrax_aft are False.
+    """
+    if params["madtrax_aft"]:
+        params["ketch_aft"] = False
+    elif params["calc_ages"] and not params["ketch_aft"]:
+        raise ValueError(
+            "No AFT age model selected. Set either ketch_aft or madtrax_aft to True."
+        )
+
+
+def disable_output_for_inversions(params: dict) -> list:
+    """Disables output from individual forward models in inversions.
+
+    The output files for individual forward models (thermal histories,
+    track-length distributions, temperatures, past ages, and age summaries) are
+    not written for inversions, as they would be written for each model in the
+    inversion. These files can be written by running a forward model with the
+    preferred input values found from the inversion.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+
+    Returns
+    -------
+    disabled : list
+        Names of the output options that were enabled and have been disabled.
+    """
+    output_keys = [
+        "write_tt_history",
+        "write_ttdp_history",
+        "write_ft_lengths",
+        "write_temps",
+        "write_past_ages",
+        "write_age_output",
+    ]
+    disabled = []
+    if params["inverse_mode"]:
+        for key in output_keys:
+            if params[key]:
+                params[key] = False
+                disabled.append(key)
+    return disabled
+
+
+def echo_model_inputs(params: dict) -> None:
+    """Prints the model input values to the screen.
+
+    The values are printed as they will be used by the model, i.e., after
+    combining YAML and command-line inputs when using tc1d-cli. Internal flags
+    that are not model inputs are not printed.
+    """
+    internal_keys = [
+        "cmd_line_call",
+        "batch_mode",
+        "inverse_mode",
+        "ero_stages_template",
+    ]
+    print("--- Model input values ---")
+    print("")
+    for key, value in params.items():
+        if key not in internal_keys:
+            print(f"- {key}: {value}")
+    print("")
+
+
 def prep_model(params):
     """Prepares models to be run as single models or in batch mode.
+
+    The models are run using a copy of params, so the parameter values passed to
+    prep_model() are not changed and can be used again (e.g., to rerun a batch
+    run).
 
     Parameters
     ----------
@@ -2742,8 +3475,19 @@ def prep_model(params):
     -------
     None
     """
+    # Make a copy of the parameters in the local namespace, as the values are
+    # changed when preparing and running the models (e.g., the values for each
+    # model in a batch run)
+    params = copy.deepcopy(params)
+
     # Define working directory path
     wd = Path.cwd()
+
+    # Select the AFT age model (Ketcham or MadTrax)
+    set_aft_model(params)
+
+    # Check the measured ages before running any models
+    check_measured_ages(params)
 
     # Create needed output directories
     if (
@@ -2833,37 +3577,34 @@ def prep_model(params):
             f"{26 * '='} This is Tc1D version {__version__} {second_star_len * '='}\n"
         )
 
+        # Print model input values, if requested
+        if params["echo_inputs"] and params["verbose"] >= 1:
+            echo_model_inputs(params)
+
     # Check that prep_model was called from the command line
     if params["cmd_line_call"]:
-        # We know all batch model values are lists, check their lengths
-        # If all are 1 then run in forward mode
-        params["batch_mode"] = False
-        params["inverse_mode"] = False
-
+        # We know all batch model values are lists
         for key in batch_keys:
-            if len(params[key]) != 1:
-                params["batch_mode"] = True
             batch_params[key] = params[key]
 
-        # Check to ensure a suitable run mode has been defined
-        run_types = ["forward", "batch", "na", "mcmc"]
-        if params["run_type"].lower() not in run_types:
-            raise ValueError(
-                f"Invalid run mode: {params['run_type']}. Must be one of {run_types}."
+        # Check that the run type matches the parameter values
+        check_run_type(params, batch_params)
+
+        # Set batch_mode and inverse_mode from the run type
+        set_run_flags(params)
+
+        # Disable output files for individual models in inversions
+        disabled_output = disable_output_for_inversions(params)
+        if disabled_output and rank == 0:
+            warnings.warn(
+                "Output files for individual models are not written for NA or MCMC "
+                f"inversions. Ignoring: {', '.join(disabled_output)}. Run a forward "
+                "model to write these files.",
+                stacklevel=2,
             )
 
-        # Further determine flags for run type
-        if params["batch_mode"]:
-            # Set inverse mode to true for NA and MCMC runs
-            if (params["run_type"].lower() == "na") or (
-                params["run_type"].lower() == "mcmc"
-            ):
-                params["inverse_mode"] = True
-            else:
-                params["run_type"] = "batch"
-
         # Create batch_mode output directories if using batch, NA, or MCMC mode
-        if params["batch_mode"] or params["inverse_mode"]:
+        if params["batch_mode"]:
             create_output_directory(wd, dir="csv")
 
         # Now we see what to do for running the model(s)
@@ -2883,16 +3624,22 @@ def prep_model(params):
             batch_run_mcmc(params, batch_params)
 
     else:
-        # If called as a function, check for lists and their lengths
-        params["batch_mode"] = False
-        params["inverse_mode"] = False
-
+        # If called as a function, find parameters given as lists or tuples
         for key in batch_keys:
-            if isinstance(params[key], list):
-                if len(params[key]) != 1:
-                    params["batch_mode"] = True
-                batch_params[key] = params[key]
-            # TODO: Raise exception here? Batch and inverse mode not supported, right?
+            if isinstance(params[key], (list, tuple)):
+                batch_params[key] = list(params[key])
+
+        # NA and MCMC inversions are only supported using tc1d-cli
+        if params["run_type"].lower() in ["na", "mcmc"]:
+            raise ValueError(
+                f"Run type '{params['run_type']}' is only supported using tc1d-cli."
+            )
+
+        # Check that the run type matches the parameter values
+        check_run_type(params, batch_params)
+
+        # Set batch_mode and inverse_mode from the run type
+        set_run_flags(params)
 
         # TODO: Remove stuff below except run_model()?
         # Create batch_mode output directories if using batch mode
@@ -2901,7 +3648,9 @@ def prep_model(params):
 
         # Now we see what to do for running the model(s)
         if not params["batch_mode"]:
-            # Convert list values, run single model
+            # Convert single-value lists to non-collection values, run single model
+            for key in batch_params:
+                params[key] = batch_params[key][0]
             run_model(params)
         else:
             # Run in batch mode
@@ -2948,7 +3697,8 @@ def log_output(params, batch_mode=False):
         if write_header:
             f.write(
                 "Model ID,Simulation time (Myr),Time step (yr),Model thickness (km),Node points,"
-                "Surface temperature (C),Basal temperature (C),Mantle adiabat,"
+                "Basal boundary condition type,Surface temperature (C),Basal temperature (C),"
+                "Basal heat flow (mW m^-2),Mantle adiabat reference temperature (C),Mantle adiabat,"
                 "Crustal density (kg m^-3),Mantle removal fraction,Mantle removal start time (Ma),"
                 "Mantle removal end time (Ma),Erosion model type,Erosion model option 1,"
                 "Erosion model option 2,Erosion model option 3,Erosion model option 4,Erosion model option 5,"
@@ -2957,9 +3707,9 @@ def log_output(params, batch_mode=False):
                 "Initial Moho depth (km),Initial Moho temperature (C),"
                 "Initial surface heat flow (mW m^-2),Initial surface elevation (km),Initial dimensionless heat production,"
                 "Final Moho depth (km),Final Moho temperature (C),Final surface heat flow (mW m^-2),"
-                "Final surface elevation (km),Final dimensionless heat production,Total exhumation (km),Average Peclet number,Minimum Peclet number, Maximum Peclet number,Apatite grain radius (um),Apatite U "
-                "concentration (ppm), Apatite Th concentration (ppm),Zircon grain radius (um),Zircon U "
-                "concentration (ppm), Zircon Th concentration (ppm),Predicted apatite (U-Th)/He age (Ma),"
+                "Final surface elevation (km),Final dimensionless heat production,Total exhumation (km),Average Peclet number,Minimum Peclet number,Maximum Peclet number,Apatite grain radius (um),Apatite U "
+                "concentration (ppm),Apatite Th concentration (ppm),Zircon grain radius (um),Zircon U "
+                "concentration (ppm),Zircon Th concentration (ppm),Predicted apatite (U-Th)/He age (Ma),"
                 "Predicted apatite (U-Th)/He closure temperature (C),Measured apatite (U-Th)/He age (Ma),"
                 "Measured apatite (U-Th)/He standard deviation (Ma),Predicted apatite fission-track age (Ma),"
                 "Predicted apatite fission-track closure temperature (C),Measured apatite fission-track age (Ma),"
@@ -2970,9 +3720,21 @@ def log_output(params, batch_mode=False):
                 "Measured zircon fission-track standard deviation (Ma),Misfit,Misfit type,Number of ages for misfit\n"
             )
             write_header = False
-        f.write(f"{params['model_id']},")
 
     return outfile
+
+
+def copy_params_for_silent_run(params: dict) -> dict:
+    """Returns a copy of params for a model run by the batch or inverse drivers.
+
+    Models run by the drivers produce no screen output or plots. Using a copy
+    ensures run_model() never changes the parameters held by the driver.
+    """
+    model_params = params.copy()
+    model_params["verbose"] = -1
+    model_params["batch_mode"] = True
+    model_params["plot_results"] = False
+    return model_params
 
 
 def batch_run(params, batch_params):
@@ -2982,9 +3744,15 @@ def batch_run(params, batch_params):
 
     # Make parameter permutation list
     param_list = list(ParameterGrid(batch_params))
+    n_models = len(param_list)
 
-    print(
-        f"{19 * '-'} Starting batch processor for {len(param_list):4} models {19 * '-'}\n"
+    # Find parameters that vary between models (for screen output)
+    varied_keys = [key for key in batch_params if len(batch_params[key]) > 1]
+
+    vprint(
+        params,
+        1,
+        f"{19 * '-'} Starting batch processor for {n_models:4} models {19 * '-'}\n",
     )
     exec_start = time.time()
 
@@ -2992,40 +3760,97 @@ def batch_run(params, batch_params):
     success = 0
     failed = 0
 
+    # Create progress bar for models (verbose >= 1)
+    pbar = tqdm(
+        total=n_models,
+        ncols=80,
+        bar_format="{percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}{postfix}]",
+        disable=params["verbose"] < 1,
+    )
+
     # Loop over list of parameters and run all permutations
-    for i in range(len(param_list)):
+    for i in range(n_models):
         outfile = log_output(params, batch_mode=True)
         model = param_list[i]
-        print(f"Iteration {i + 1}", end="", flush=True)
         # Update model parameters
         for key in batch_params:
             params[key] = model[key]
+        model_text = ", ".join(f"{key}={model[key]}" for key in varied_keys)
 
         try:
-            run_model(params)
-            print("Complete")
+            run_model(copy_params_for_silent_run(params))
+            vprint(params, 2, f"Model {i + 1}/{n_models} ({model_text}): complete")
             success += 1
-        # TODO: Should make a complete list of exceptions to catch
-        except ValueError:
-            print("FAILED!")
-            # FIXME: outfile is not defined when models crash...
-            # Should this also be handled in log_output()?
+        except MODEL_ERRORS as e:
+            vprint(params, 1, f"Model {i + 1}/{n_models} ({model_text}): FAILED ({e})")
+            # Output values are left empty for failed models
             with open(outfile, "a+") as f:
                 f.write(
-                    f"{params['t_total']:.4f},{params['dt']:.4f},{params['max_depth']:.4f},{params['nx']},{params['bc_type']},"
+                    f"{params['model_id']},{params['t_total']:.4f},{params['dt']:.4f},{params['max_depth']:.4f},{params['nx']},{params['bc_type']},"
                     f"{params['temp_surf']:.4f},{params['temp_base']:.4f},{params['flux_base']:.4f},{params['temp_adiabat_ref']:.4f},{params['mantle_adiabat']},"
                     f"{params['rho_crust']:.4f},{params['removal_fraction']:.4f},{params['removal_start_time']:.4f},"
                     f"{params['removal_end_time']:.4f},"
                     f"{params['ero_type']},{params['ero_option1']:.4f},"
                     f"{params['ero_option2']:.4f},{params['ero_option3']:.4f},{params['ero_option4']:.4f},{params['ero_option5']:.4f},{params['ero_option6']:.4f},{params['ero_option7']:.4f},{params['ero_option8']:.4f},{params['ero_option9']:.4f},{params['ero_option10']:.4f},{params['mantle_velocity']:.4f},{params['init_moho_depth']:.4f},,,,,,,,,,,,,,{params['ap_rad']:.4f},{params['ap_uranium']:.4f},"
-                    f"{params['ap_thorium']:.4f},{params['zr_rad']:.4f},{params['zr_uranium']:.4f},{params['zr_thorium']:.4f},,,,,,,,,,,,,,,\n"
+                    f"{params['ap_thorium']:.4f},{params['zr_rad']:.4f},{params['zr_uranium']:.4f},{params['zr_thorium']:.4f},,,,,,,,,,,,,,,,,,,\n"
                 )
             failed += 1
 
+        # Update progress bar
+        pbar.set_postfix_str(f"ok={success}, failed={failed}", refresh=False)
+        pbar.update(1)
+
+    pbar.close()
+
     exec_end = time.time()
-    print(
-        f"\n{3 * '-'} Execution completed in {exec_end - exec_start:10.4f} seconds ({success:4} succeeded, {failed:4} failed) {4 * '-'}"
-    )
+    if params["verbose"] >= 1:
+        print(
+            f"\n{3 * '-'} Execution completed in {exec_end - exec_start:10.4f} seconds ({success:4} succeeded, {failed:4} failed) {4 * '-'}"
+        )
+    elif params["verbose"] == 0:
+        print(f"Batch run completed: {success} succeeded, {failed} failed")
+
+
+def exceeds_ero_type2_limits(
+    values: dict, params: dict, max_exhumation: float, max_burial: float
+) -> bool:
+    """Checks whether a model exceeds the exhumation or burial limits for ero_type 2.
+
+    In the step-function erosion model (ero_type 2), ero_option1, 3, 5, 7 and 9
+    are the thicknesses (km) eroded in each interval with negative values for
+    burial. The total exhumation (or burial) is the cumulative sum of the
+    thicknesses from the start of the model, so burial can be offset by
+    exhumation (and vice versa). The limits are exceeded if the total exhumation
+    is greater than max_exhumation or the total burial after is greater than
+    max_burial after any interval. In addition, the limit is exceeded if the
+    sample would end above the surface (negative total exhumation at the end of
+    the model). Models that exceed the limits are rejected in NA and MCMC inversions.
+
+    Parameters
+    ----------
+    values : dict
+        Values of the inverted parameters. Thicknesses that are not inverted are
+        taken from params.
+    params : dict
+        Dictionary of model parameter values.
+    max_exhumation : float
+        Maximum total exhumation (km).
+    max_burial : float
+        Maximum total burial (km).
+
+    Returns
+    -------
+    bool
+        True if the model exceeds the limits, False otherwise.
+    """
+    total = 0.0
+    for key in [f"ero_option{i}" for i in (1, 3, 5, 7, 9)]:
+        total += values.get(key, params[key])
+        # Return True if limits are exceeded
+        if total > max_exhumation or total < -max_burial:
+            return True
+    # Return True if sample ends above the surface, False otherwise
+    return total < 0.0
 
 
 def batch_run_na(params, batch_params):
@@ -3033,16 +3858,20 @@ def batch_run_na(params, batch_params):
     # Define working directory path
     wd = Path.cwd()
 
-    print(f"{27 * '-'} Starting NA inverse mode {27 * '-'}\n")
+    vprint(params, 1, f"{27 * '-'} Starting NA inverse mode {27 * '-'}\n")
     exec_start = time.time()
 
     # BG: robust ero_type scalar for NA (CLI often stores lists)
     ero_type_val = params.get("ero_type", None)
-    ero_type0 = (
+    ero_type_scalar = (
         ero_type_val[0]
         if isinstance(ero_type_val, (list, tuple, np.ndarray))
         else ero_type_val
-    ) == 0
+    )
+    ero_type0 = ero_type_scalar == 0
+    # The exhumation and burial limits currently apply only to the step-function
+    # erosion model (ero_type 2), where ero_option1, 3, 5, 7 and 9 are thicknesses (km)
+    ero_type2 = ero_type_scalar == 2
 
     # Objective function to be minimised, run for misfit
     def objective(x):
@@ -3086,6 +3915,7 @@ def batch_run_na(params, batch_params):
 
                 # BG: reject invalid duration combinations (no crash)
                 if new_template is None:
+                    vprint(params, 2, "Rejected: invalid erosion stage durations")
                     return 1e9
 
             # ---- p1/p2/p3 ----
@@ -3098,7 +3928,16 @@ def batch_run_na(params, batch_params):
                 )
 
             # Parsed stages used by the forward model
-            params["ero_stages"] = read_ero_stages_from_yaml(new_template)
+            # Reject models with invalid stage values (e.g., a sampled value
+            # outside the allowed range for the stage type)
+            try:
+                params["ero_stages"] = read_ero_stages_from_yaml(new_template)
+            except MODEL_ERRORS as e:
+                sample_text = ", ".join(
+                    f"{k}={float(v):.4g}" for k, v in filtered_params.items()
+                )
+                vprint(params, 1, f"[ERROR] Model failed for {sample_text}: {e}")
+                return 1e10
             params["ero_total_stage_sec"] = sum(
                 st["dt_sec"] for st in params["ero_stages"]
             )
@@ -3106,73 +3945,44 @@ def batch_run_na(params, batch_params):
             # Optional: keep for debug
             # params["ero_stages_current_template"] = new_template
 
-        # BG: Get erosion parameters with default fallback from global params
-        ero1 = filtered_params.get("ero_option1", params.get("ero_option1", 0.0))
-        ero3_final = filtered_params.get("ero_option3", params.get("ero_option3", 0.0))
-        ero5_final = filtered_params.get("ero_option5", params.get("ero_option5", 0.0))
-        ero7_final = filtered_params.get("ero_option7", params.get("ero_option7", 0.0))
-        ero9_final = filtered_params.get("ero_option9", params.get("ero_option9", 0.0))
-
-        # BG: Apply constraint to ero_option3 if it is part of the inverted parameters
-        # Ero option 3
-        if "ero_option3" in filtered_params:
-            upper_bound = max_exhumation - ero1  # cannot exhume >35 km
-            lower_bound = -max_burial - ero1  # cannot bury >15 km
-            ero3_final = max(lower_bound, min(ero3_final, upper_bound))
-            filtered_params["ero_option3"] = ero3_final
-
-        # Ero option 5
-        if "ero_option5" in filtered_params:
-            upper_bound = max_exhumation - (ero1 + ero3_final)
-            lower_bound = -max_burial - (ero1 + ero3_final)
-            ero5_final = max(lower_bound, min(ero5_final, upper_bound))
-            filtered_params["ero_option5"] = ero5_final
-
-        # Ero option 7
-        if "ero_option7" in filtered_params:
-            upper_bound = max_exhumation - (ero1 + ero3_final + ero5_final)
-            lower_bound = -max_burial - (ero1 + ero3_final + ero5_final)
-            ero7_final = max(lower_bound, min(ero7_final, upper_bound))
-            filtered_params["ero_option7"] = ero7_final
-
-        # Ero option 9
-        if "ero_option9" in filtered_params:
-            upper_bound = max_exhumation - (ero1 + ero3_final + ero5_final + ero7_final)
-            lower_bound = -max_burial - (ero1 + ero3_final + ero5_final + ero7_final)
-            ero9_final = max(lower_bound, min(ero9_final, upper_bound))
-            filtered_params["ero_option9"] = ero9_final
-
         # Add bounds to parameters
         params.update(filtered_params)
-        cleaned_filtered = {k: float(v) for k, v in filtered_params.items()}
-        print(f"The current values are: {cleaned_filtered}")
+        values_text = ", ".join(
+            f"{k}={float(v):.4g}" for k, v in filtered_params.items()
+        )
 
-        # BG: Cumulative constraint to prevent elevation above the surface
-        cumulative_erosion = ero1 + ero3_final + ero5_final + ero7_final + ero9_final
-        if cumulative_erosion < 0:
-            print("Rejected: model would place the sample above surface.")
-            return 1e10  # Or some large misfit to reject the model
+        # Reject models that exceed the total exhumation or burial limits for
+        # ero_type 2 only. A large misfit is used rather than infinity, as the
+        # best model is the one with the minimum misfit and the NA appraiser uses
+        # -misfit as the log posterior probability density.
+        if ero_type2 and exceeds_ero_type2_limits(
+            filtered_params, params, max_exhumation, max_burial
+        ):
+            vprint(
+                params,
+                2,
+                f"{values_text} -> rejected (exceeds total exhumation or burial limits)",
+            )
+            return 1e10
 
-        # ------------------------------------------------------------
-        # BG: Silence forward-model verbosity during NA evaluations
-        # by forcing batch_mode=True just for this run_model() call.
-        # This prevents printing:
-        #   --- Calculating initial thermal model ---
-        #   --- Calculating transient thermal model ---
-        #   - Step ...
-        # ------------------------------------------------------------
-        _prev_batch_mode = params.get("batch_mode", False)
-        params["batch_mode"] = True
+        # Run the forward model silently using a copy of the parameters
+        # Reject models that fail (like done for batch runs and MCMC)
         try:
-            misfit = run_model(params)
-        finally:
-            params["batch_mode"] = _prev_batch_mode
+            misfit = run_model(copy_params_for_silent_run(params))
+        except MODEL_ERRORS as e:
+            vprint(params, 1, f"[ERROR] Model failed for {values_text}: {e}")
+            return 1e10
 
-        print(f"The current misfit is: {misfit}\n")
+        if misfit is None:
+            vprint(params, 2, f"{values_text} -> no misfit (no measured ages)")
+        else:
+            vprint(params, 2, f"{values_text} -> misfit {misfit:.4f}")
         return misfit
 
     param_list = list(ParameterGrid(batch_params))
     log_output(params, batch_mode=True)
+    # Inversion models are not given model IDs in the log file
+    params["model_id"] = ""
 
     # FIXME: Are these needed???
     # success = 0
@@ -3232,6 +4042,17 @@ def batch_run_na(params, batch_params):
     na_ni = int(params["na_ni"])  # BG: NA - size of initial random search
     na_n = int(params["na_n"])  # BG: NA - number of NA iterations
 
+    # Print inversion setup
+    vprint(params, 1, f"Inverting {len(param_names)} parameter(s):")
+    for name, (low, high) in zip(param_names, bounds):
+        vprint(params, 1, f"- {name}: {low} to {high}")
+    vprint(
+        params,
+        1,
+        f"NA settings: ns={na_ns}, nr={na_nr}, ni={na_ni}, n={na_n}, "
+        f"n_resample={params['na_n_resample']}, n_walkers={params['na_n_walkers']}\n",
+    )
+
     # Initialize NA searcher (BG: controlled by CLI flags)
     searcher = NASearcher(
         objective,
@@ -3245,56 +4066,6 @@ def batch_run_na(params, batch_params):
     # Run the direct search phase
     searcher.run()  # results stored in searcher.samples and searcher.objectives
 
-    # BG: Apply constraints after search using parameter names to avoid index errors
-    for i in searcher.samples:
-        param_dict = dict(zip(filtered_params.keys(), i))
-
-        ero1 = param_dict.get("ero_option1", 0.0)
-        ero3 = param_dict.get("ero_option3", 0.0)
-        ero5 = param_dict.get("ero_option5", 0.0)
-        ero7 = param_dict.get("ero_option7", 0.0)
-        ero9 = param_dict.get("ero_option9", 0.0)
-
-        if "ero_option3" in param_dict:
-            upper = max_exhumation - ero1
-            lower = -max_burial - ero1
-            param_dict["ero_option3"] = max(lower, min(ero3, upper))
-
-        if "ero_option5" in param_dict:
-            upper = max_exhumation - (ero1 + param_dict.get("ero_option3", 0.0))
-            lower = -max_burial - (ero1 + param_dict.get("ero_option3", 0.0))
-            param_dict["ero_option5"] = max(lower, min(ero5, upper))
-
-        if "ero_option7" in param_dict:
-            upper = max_exhumation - (
-                ero1
-                + param_dict.get("ero_option3", 0.0)
-                + param_dict.get("ero_option5", 0.0)
-            )
-            lower = -max_burial - (
-                ero1
-                + param_dict.get("ero_option3", 0.0)
-                + param_dict.get("ero_option5", 0.0)
-            )
-            param_dict["ero_option7"] = max(lower, min(ero7, upper))
-
-        if "ero_option9" in param_dict:
-            upper = max_exhumation - (
-                ero1
-                + param_dict.get("ero_option3", 0.0)
-                + param_dict.get("ero_option5", 0.0)
-                + param_dict.get("ero_option7", 0.0)
-            )
-            lower = -max_burial - (
-                ero1
-                + param_dict.get("ero_option3", 0.0)
-                + param_dict.get("ero_option5", 0.0)
-                + param_dict.get("ero_option7", 0.0)
-            )
-            param_dict["ero_option9"] = max(lower, min(ero9, upper))
-
-        i[:] = [param_dict[k] for k in filtered_params.keys()]
-
     # BG: Read NA appraiser settings from params (BG)
     na_n_resample = int(params["na_n_resample"])  # BG: total new samples
     na_n_walkers = int(params["na_n_walkers"])  # BG: parallel walkers
@@ -3306,13 +4077,16 @@ def batch_run_na(params, batch_params):
         bounds=bounds,
         n_resample=na_n_resample,  # BG: number of desired new samples
         n_walkers=na_n_walkers,  # BG: number of parallel walkers
+        verbose=params["verbose"] >= 1,  # Show appraiser progress bar
     )
 
     appraiser.run()  # Results stored in appraiser.samples
-    print(f"Appraiser mean: {appraiser.mean}")
-    print(f"Appraiser mean error: {appraiser.sample_mean_error}")
-    print(f"Appraiser covariance: {appraiser.covariance}")
-    print(f"Appraiser covariance error: {appraiser.sample_covariance_error}")
+    vprint(params, 1, f"\nAppraiser mean: {appraiser.mean}")
+    vprint(params, 2, f"Appraiser mean error: {appraiser.sample_mean_error}")
+    vprint(params, 2, f"Appraiser covariance: {appraiser.covariance}")
+    vprint(
+        params, 2, f"Appraiser covariance error: {appraiser.sample_covariance_error}"
+    )
 
     # BG: Safely extract best parameter set using param names
     best = searcher.samples[np.argmin(searcher.objectives)]
@@ -3356,53 +4130,9 @@ def batch_run_na(params, batch_params):
         params["ero_stages"] = read_ero_stages_from_yaml(new_template_best)
         params["ero_total_stage_sec"] = sum(st["dt_sec"] for st in params["ero_stages"])
 
-    ero1 = best_dict.get("ero_option1", 0.0)
-    # FIXME: Delete line below???
-    ero3 = best_dict.get("ero_option3", 0.0)
-
-    # BG: Apply constraints only to parameters being inverted
-    ero3 = best_dict.get("ero_option3", 0.0)
-    ero5 = best_dict.get("ero_option5", 0.0)
-    ero7 = best_dict.get("ero_option7", 0.0)
-    ero9 = best_dict.get("ero_option9", 0.0)
-
-    if "ero_option3" in best_dict:
-        upper = max_exhumation - ero1
-        lower = -max_burial - ero1
-        best_dict["ero_option3"] = max(lower, min(ero3, upper))
-
-    if "ero_option5" in best_dict:
-        upper = max_exhumation - (ero1 + best_dict.get("ero_option3", 0.0))
-        lower = -max_burial - (ero1 + best_dict.get("ero_option3", 0.0))
-        best_dict["ero_option5"] = max(lower, min(ero5, upper))
-
-    if "ero_option7" in best_dict:
-        upper = max_exhumation - (
-            ero1 + best_dict.get("ero_option3", 0.0) + best_dict.get("ero_option5", 0.0)
-        )
-        lower = -max_burial - (
-            ero1 + best_dict.get("ero_option3", 0.0) + best_dict.get("ero_option5", 0.0)
-        )
-        best_dict["ero_option7"] = max(lower, min(ero7, upper))
-
-    if "ero_option9" in best_dict:
-        upper = max_exhumation - (
-            ero1
-            + best_dict.get("ero_option3", 0.0)
-            + best_dict.get("ero_option5", 0.0)
-            + best_dict.get("ero_option7", 0.0)
-        )
-        lower = -max_burial - (
-            ero1
-            + best_dict.get("ero_option3", 0.0)
-            + best_dict.get("ero_option5", 0.0)
-            + best_dict.get("ero_option7", 0.0)
-        )
-        best_dict["ero_option9"] = max(lower, min(ero9, upper))
-
-    # BG: Rebuild best list in correct parameter order
-    best[:] = [best_dict[k] for k in filtered_params.keys()]
-    print(f" The best parameters are: {best}")
+    best_text = ", ".join(f"{k}={float(v):.4g}" for k, v in best_dict.items())
+    vprint(params, 0, f"\nBest parameters: {best_text}")
+    vprint(params, 0, f"Best misfit: {float(np.min(searcher.objectives)):.4f}")
 
     # Write searcher results to file
     outfile = wd / "csv" / "na_searcher_results.csv"
@@ -3435,7 +4165,7 @@ def batch_run_na(params, batch_params):
     if params["save_plots"]:
         savefile = wd / "png" / "na_misfit.png"
         plt.savefig(savefile, dpi=300)
-        print(f"- NA misfit plot written to {savefile}")
+        vprint(params, 1, f"- NA misfit plot written to {savefile}")
     if params["display_plots"]:
         plt.show()
     else:
@@ -3484,7 +4214,7 @@ def batch_run_na(params, batch_params):
         if params["save_plots"]:
             savefile = wd / "png" / "na_samples.png"
             plt.savefig(savefile, dpi=300)
-            print(f"- NA samples scatter plot written to {savefile}")
+            vprint(params, 1, f"- NA samples scatter plot written to {savefile}")
         if params["display_plots"]:
             plt.show()
         else:
@@ -3515,7 +4245,7 @@ def batch_run_na(params, batch_params):
     if params["save_plots"]:
         savefile = wd / "png" / "na_covariance_matrix.png"
         plt.savefig(savefile, dpi=300)
-        print(f"- NA covariance matrix plot written to {savefile}")
+        vprint(params, 1, f"- NA covariance matrix plot written to {savefile}")
     if params["display_plots"]:
         plt.show()
     else:
@@ -3543,7 +4273,7 @@ def batch_run_na(params, batch_params):
         if params["save_plots"]:
             savefile = wd / "png" / "na_voronoi.png"
             plt.savefig(savefile, dpi=300)
-            print(f"- NA Voronoi diagram written to {savefile}")
+            vprint(params, 1, f"- NA Voronoi diagram written to {savefile}")
         if params["display_plots"]:
             plt.show()
         else:
@@ -3597,25 +4327,29 @@ def batch_run_na(params, batch_params):
         if params["save_plots"]:
             savefile = wd / "png" / "na_voronoi.png"
             plt.savefig(savefile, dpi=300)
-            print(f"- NA Voronoi diagram written to {savefile}")
+            vprint(params, 1, f"- NA Voronoi diagram written to {savefile}")
         if params["display_plots"]:
             plt.show()
         else:
             plt.close()
 
     # BG: Plot univariate histograms for each inverted parameter
-    fig, axs = plt.subplots(nparams, 1, figsize=(5, 2.5 * nparams), tight_layout=True)
+    # (squeeze=False keeps axs as an array even when there is only one parameter)
+    fig, axs = plt.subplots(
+        nparams, 1, figsize=(5, 2.5 * nparams), tight_layout=True, squeeze=False
+    )
     for i in range(nparams):
-        axs[i].hist(searcher.samples[:, i], bins=15, color="grey", edgecolor="black")
-        axs[i].set_xlabel(paramkeys[i])
-        axs[i].set_ylabel("Count")
-        axs[i].set_title(f"Histogram of {paramkeys[i]}")
+        ax = axs[i, 0]
+        ax.hist(searcher.samples[:, i], bins=15, color="grey", edgecolor="black")
+        ax.set_xlabel(paramkeys[i])
+        ax.set_ylabel("Count")
+        ax.set_title(f"Histogram of {paramkeys[i]}")
 
     plt.suptitle("Parameter distributions from NA search", y=1.02)
     if params["save_plots"]:
         savefile = wd / "png" / "na_histograms.png"
         plt.savefig(savefile, dpi=300)
-        print(f"- NA histograms written to {savefile}")
+        vprint(params, 1, f"- NA histograms written to {savefile}")
     if params["display_plots"]:
         plt.show()
     else:
@@ -3624,8 +4358,10 @@ def batch_run_na(params, batch_params):
     # Stop timer here if not displaying plots
     if not params["display_plots"]:
         exec_end = time.time()
-    print(
-        f"\n{17 * '-'} NA execution completed in {exec_end - exec_start:10.4f} seconds {17 * '-'}"
+    vprint(
+        params,
+        1,
+        f"\n{17 * '-'} NA execution completed in {exec_end - exec_start:10.4f} seconds {17 * '-'}",
     )
 
     # FIXME: Does the line below work???
@@ -3648,14 +4384,15 @@ def log_prior(x):
 
     # BG: robust ero_type scalar
     ero_type_val = global_params.get("ero_type", None)
-    ero_type0 = (
+    ero_type_scalar = (
         ero_type_val[0]
         if isinstance(ero_type_val, (list, tuple, np.ndarray))
         else ero_type_val
-    ) == 0
+    )
+    ero_type0 = ero_type_scalar == 0
 
     # BG: For ero_type=0, skip ero_option* cumulative constraints
-    # BG: (they apply to ero_type>0 only).
+    # BG: (they apply to ero_type=2 only).
     # BG: Apply only stage-based constraints (e.g., sum of sampled stage durations <= t_total).
     if ero_type0:
         # Reject samples where sum(duration) > t_total
@@ -3678,44 +4415,17 @@ def log_prior(x):
 
         return 0.0
 
+    # The exhumation and burial limits below only apply to the step-function
+    # erosion model (ero_type 2), where ero_option1, 3, 5, 7 and 9 are
+    # thicknesses (km)
+    if ero_type_scalar != 2:
+        return 0.0
+
     param_dict = dict(zip(global_param_names, x))
-    ero1 = param_dict.get("ero_option1", global_params.get("ero_option1", 0.0))
-    ero3 = param_dict.get("ero_option3", global_params.get("ero_option3", 0.0))
-    ero5 = param_dict.get("ero_option5", global_params.get("ero_option5", 0.0))
-    ero7 = param_dict.get("ero_option7", global_params.get("ero_option7", 0.0))
-    ero9 = param_dict.get("ero_option9", global_params.get("ero_option9", 0.0))
-
-    # Interval 3
-    if "ero_option3" in param_dict:
-        upper = global_max_exhumation - ero1
-        lower = -global_max_burial - ero1
-        if not (lower <= ero3 <= upper):
-            return -np.inf
-
-    # Interval 5
-    if "ero_option5" in param_dict:
-        upper = global_max_exhumation - (ero1 + ero3)
-        lower = -global_max_burial - (ero1 + ero3)
-        if not (lower <= ero5 <= upper):
-            return -np.inf
-
-    # Interval 7
-    if "ero_option7" in param_dict:
-        upper = global_max_exhumation - (ero1 + ero3 + ero5)
-        lower = -global_max_burial - (ero1 + ero3 + ero5)
-        if not (lower <= ero7 <= upper):
-            return -np.inf
-
-    # Interval 9
-    if "ero_option9" in param_dict:
-        upper = global_max_exhumation - (ero1 + ero3 + ero5 + ero7)
-        lower = -global_max_burial - (ero1 + ero3 + ero5 + ero7)
-        if not (lower <= ero9 <= upper):
-            return -np.inf
-
-    # Total thickness must remain >= 0 km (cannot end above surface)
-    cumulative = ero1 + ero3 + ero5 + ero7 + ero9
-    if cumulative < 0.0:
+    exceeds_ero_depo_limit = exceeds_ero_type2_limits(
+        param_dict, global_params, global_max_exhumation, global_max_burial
+    )
+    if exceeds_ero_depo_limit:
         return -np.inf
 
     return 0.0
@@ -3729,49 +4439,45 @@ def log_likelihood(x):
         try:
             new_dict[k] = float(v[0]) if isinstance(v, list) else float(v)
         except (ValueError, TypeError):
-            print(f"[WARNING] Could not convert {k}={v} to float.")
+            vprint(global_params, 1, f"[WARNING] Could not convert {k}={v} to float.")
             return -np.inf
 
     params_local = copy.deepcopy(global_params)
     params_local.update(new_dict)
 
-    # BG: Force MCMC/inverse context (safety belt)
-    params_local["inverse_mode"] = True
-    params_local["run_type"] = "mcmc"
-
     cleaned_dict = {k: float(v) for k, v in new_dict.items()}
-    print(f"[MCMC] Testing params: {cleaned_dict}")
+    values_text = ", ".join(f"{k}={v:.4g}" for k, v in cleaned_dict.items())
 
-    # BG: Rebuild YAML ero_type=0 stages if stage params are sampled in this MCMC step
-    ok = _rebuild_ero_stages_from_sample(params_local, cleaned_dict)
-    if not ok:
-        return -np.inf
-
+    # Reject models that fail (e.g., invalid erosion stages or an unstable thermal
+    # solution), as done for batch runs and NA inversions. Other errors are not
+    # caught, so that problems in the code stop the inversion.
     try:
-        # BG: Silence forward-model verbosity during MCMC evaluations
-        _prev_batch_mode = params_local.get("batch_mode", False)
-        params_local["batch_mode"] = True
-        try:
-            misfit = run_model(params_local)
-        finally:
-            params_local["batch_mode"] = _prev_batch_mode
-
-        if not np.isfinite(misfit):
+        # BG: Rebuild YAML ero_type=0 stages if stage params are sampled in this MCMC step
+        ok = _rebuild_ero_stages_from_sample(params_local, cleaned_dict)
+        if not ok:
+            vprint(
+                params_local, 2, f"{values_text} -> rejected (invalid erosion stages)"
+            )
             return -np.inf
 
-        print(f"Misfit: {misfit}")
+        # Run the forward model silently using a copy of the parameters
+        misfit = run_model(copy_params_for_silent_run(params_local))
 
-        # BG: Standard Gaussian log-likelihood assuming independent normal
-        # BG: errors and using chi-square misfit.
-        return -0.5 * misfit
-
-    except Exception as e:
-        print(f"[ERROR] run_model failed: {e}")
-        if params_local.get("debug", False):
-            import traceback
-
+    except MODEL_ERRORS as e:
+        vprint(params_local, 1, f"[ERROR] Model failed for {values_text}: {e}")
+        if params_local["verbose"] >= 2:
             traceback.print_exc()
         return -np.inf
+
+    if not np.isfinite(misfit):
+        vprint(params_local, 2, f"{values_text} -> rejected (misfit not finite)")
+        return -np.inf
+
+    vprint(params_local, 2, f"{values_text} -> misfit {misfit:.4f}")
+
+    # BG: Standard Gaussian log-likelihood assuming independent normal
+    # BG: errors and using chi-square misfit.
+    return -0.5 * misfit
 
 
 def log_probability(x):
@@ -3793,6 +4499,8 @@ def batch_run_mcmc(params, batch_params):
 
     # print("--- Starting MCMC inverse mode ---\n")
     log_output(params, batch_mode=True)
+    # Inversion models are not given model IDs in the log file
+    params["model_id"] = ""
 
     # ------------------------------------------------------------
     # BG: MCMC does NOT need a ParameterGrid (that is for batch/grids).
@@ -3863,7 +4571,7 @@ def batch_run_mcmc(params, batch_params):
             "BG: MCMC requires at least one parameter range to invert (ndim=0)."
         )
 
-    # BG: Conservative physical constraints (prior guards)
+    # BG: Conservative physical constraints (prior guards, ero_type 2 only)
     max_exhumation = 35.0  # km (or equivalent model unit, consistent with your prior)
     max_burial = 15.0  # km (or equivalent model unit)
 
@@ -3897,22 +4605,41 @@ def batch_run_mcmc(params, batch_params):
     ]
 
     # Handle serial and parallel use nicely
-    try:
-        pool = MPIPool()
+    pool = None
+    if HAS_MPI:
+        try:
+            pool = MPIPool()
+        except ValueError:
+            # mpi4py is installed but the run has only one MPI process
+            pool = None
+
+    # TODO: Should we allow threading with joblib or multiprocessing? Would be faster for multicore local jobs
+    if pool is not None:
         if not pool.is_master():
             pool.wait()
             sys.exit(0)
-        if pool.rank == 0:
-            print(
-                f"{8 * '-'} Starting MCMC inverse mode (parallel mode; {pool.size:4} MPI processes) {8 * '-'}\n"
-            )
-            exec_start = time.time()
-    # Catch the TypeError assuming MPIPool is set to None, or ValueError assuming 1 MPI process
-    # TODO: Should we allow threading with joblib or multiprocessing? Would be faster for multicore local jobs
-    except (TypeError, ValueError):
-        pool = None
-        print(f"{16 * '-'} Starting MCMC inverse mode (single processor) {17 * '-'}\n")
-        exec_start = time.time()
+        vprint(
+            params,
+            1,
+            f"{7 * '-'} Starting MCMC inverse mode (parallel mode; {pool.size:4} worker processes) {6 * '-'}\n",
+        )
+    else:
+        vprint(
+            params,
+            1,
+            f"{16 * '-'} Starting MCMC inverse mode (single processor) {17 * '-'}\n",
+        )
+    exec_start = time.time()
+
+    # Print inversion setup
+    vprint(params, 1, f"Inverting {ndim} parameter(s):")
+    for name, (low, high) in zip(param_names, bounds):
+        vprint(params, 1, f"- {name}: {low} to {high}")
+    vprint(
+        params,
+        1,
+        f"MCMC settings: walkers={nwalkers}, steps={nsteps}, discard={discard}, thin={thin}\n",
+    )
 
     # BG: Build sampler (optionally parallelized with an emcee pool)
     sampler = emcee.EnsembleSampler(
@@ -3924,7 +4651,9 @@ def batch_run_mcmc(params, batch_params):
 
     # BG: Always close the pool, even if the MCMC run errors out
     try:
-        sampler.run_mcmc(initial_state=p0, nsteps=nsteps, progress=True)
+        sampler.run_mcmc(
+            initial_state=p0, nsteps=nsteps, progress=params["verbose"] >= 1
+        )
     finally:
         if pool is not None:
             pool.close()
@@ -3969,9 +4698,10 @@ def batch_run_mcmc(params, batch_params):
     best_idx = np.argmin(flat_misfits)
     best = flat_samples[best_idx]
     best_dict = dict(zip(param_names, best))
-    print(f"The best parameters are: { {k: float(v) for k, v in best_dict.items()} }")
-    print(f"Best misfit: {float(flat_misfits[best_idx])}")
-    print(f"Best log probability: {float(flat_log_probs[best_idx])}")
+    best_text = ", ".join(f"{k}={float(v):.4g}" for k, v in best_dict.items())
+    vprint(params, 0, f"\nBest parameters: {best_text}")
+    vprint(params, 0, f"Best misfit: {float(flat_misfits[best_idx]):.4f}")
+    vprint(params, 1, f"Best log probability: {float(flat_log_probs[best_idx]):.4f}")
 
     # Stop timer before displaying plots if plots are to be displayed
     if params["display_plots"]:
@@ -3989,7 +4719,7 @@ def batch_run_mcmc(params, batch_params):
     if params["save_plots"]:
         savefile = wd / "png" / "mcmc_neg_log_posterior.png"
         plt.savefig(savefile, dpi=300)
-        print(f"- MCMC negative log-posterior plot written to {savefile}")
+        vprint(params, 1, f"- MCMC negative log-posterior plot written to {savefile}")
     if params["display_plots"]:
         plt.show()
     else:
@@ -4009,7 +4739,7 @@ def batch_run_mcmc(params, batch_params):
     if params["save_plots"]:
         savefile = wd / "png" / "mcmc_chains.png"
         plt.savefig(savefile, dpi=300)
-        print(f"- MCMC chain plot written to {savefile}")
+        vprint(params, 1, f"- MCMC chain plot written to {savefile}")
     if params["display_plots"]:
         plt.show()
     else:
@@ -4026,7 +4756,7 @@ def batch_run_mcmc(params, batch_params):
     if params["save_plots"]:
         savefile = wd / "png" / "mcmc_misfit.png"
         plt.savefig(savefile, dpi=300)
-        print(f"- MCMC misfit plot written to {savefile}")
+        vprint(params, 1, f"- MCMC misfit plot written to {savefile}")
     if params["display_plots"]:
         plt.show()
     else:
@@ -4034,18 +4764,27 @@ def batch_run_mcmc(params, batch_params):
 
     # BG: Use corner plot to visualize marginal distributions and parameter correlations
     # TODO: Define variable for plot if modifying plot format
-    corner.corner(
+    # corner fails to plot the best values (truths) for a single parameter, so the
+    # best value is plotted separately in that case
+    if ndim > 1:
+        corner_truths = best
+    else:
+        corner_truths = None
+    fig = corner.corner(
         flat_samples,
         labels=param_names,
-        truths=best,
+        truths=corner_truths,
         show_titles=True,
         title_fmt=".2f",
         title_kwargs={"fontsize": 10},
     )
+    if ndim == 1:
+        # Same color corner uses for the best values (truths)
+        fig.axes[0].axvline(best[0], color="#4682b4")
     if params["save_plots"]:
         savefile = wd / "png" / "mcmc_corner.png"
         plt.savefig(savefile, dpi=300)
-        print(f"- MCMC corner plot written to {savefile}")
+        vprint(params, 1, f"- MCMC corner plot written to {savefile}")
     if params["display_plots"]:
         plt.show()
     else:
@@ -4073,8 +4812,10 @@ def batch_run_mcmc(params, batch_params):
                 wd / "png" / f"mcmc_scatter_{param_names[i]}_vs_{param_names[j]}.png"
             )
             plt.savefig(savefile, dpi=300)
-            print(
-                f"- MCMC scatter plot for {param_names[i]} versus {param_names[j]} written to {savefile}"
+            vprint(
+                params,
+                1,
+                f"- MCMC scatter plot for {param_names[i]} versus {param_names[j]} written to {savefile}",
             )
         if params["display_plots"]:
             plt.show()
@@ -4087,35 +4828,171 @@ def batch_run_mcmc(params, batch_params):
     # Stop timer here if not displaying plots
     if not params["display_plots"]:
         exec_end = time.time()
-    print(
-        f"\n{16 * '-'} MCMC execution completed in {exec_end - exec_start:10.4f} seconds {16 * '-'}"
+    vprint(
+        params,
+        1,
+        f"\n{16 * '-'} MCMC execution completed in {exec_end - exec_start:10.4f} seconds {16 * '-'}",
     )
+
+
+def get_particle_temp_and_pressure(
+    depth: float,
+    moho_depth: float,
+    fixed_moho: bool,
+    temp_surf: float,
+    interp_temp,
+    interp_pressure,
+) -> Tuple[float, float]:
+    """Returns the temperature and pressure for a tracked particle at depth.
+
+    Particles within 5 cm of the surface are assigned the surface temperature
+    (temp_surf) and zero pressure. For fixed-Moho models, particles below the Moho
+    are assigned the Moho temperature and pressure.
+    """
+    if abs(depth) <= 5.0e-2:
+        return float(temp_surf), 0.0
+    if depth > moho_depth and fixed_moho:
+        return float(interp_temp(moho_depth)), float(interp_pressure(moho_depth))
+    return float(interp_temp(depth)), float(interp_pressure(depth))
+
+
+def check_starting_depths(
+    depths: np.ndarray,
+    surface_times_ma: np.ndarray,
+    max_depth: float,
+    fixed_moho: bool,
+    moho_depth: float,
+) -> None:
+    """Checks that the tracked samples start within the model.
+
+    The starting depths are found by running the erosion model backwards from the
+    time each sample reaches the surface. A sample that would start above the
+    surface or below the base of the model cannot be tracked. However, samples
+    below the base of the model are allowed for fixed-Moho models, as samples
+    below the Moho are assigned the Moho temperature and pressure.
+
+    Parameters
+    ----------
+    depths : numpy.ndarray
+        Starting depths of the tracked samples (m).
+    surface_times_ma : numpy.ndarray
+        Times when the tracked samples reach the surface (Ma).
+    max_depth : float
+        Depth of the base of the model (m).
+    fixed_moho : bool
+        Whether the Moho depth is fixed.
+    moho_depth : float
+        Depth of the Moho (m).
+
+    Raises
+    ------
+    ValueError
+        If a sample starts above the surface or below the base of the model.
+    """
+    for depth, surface_time in zip(depths, surface_times_ma):
+        if depth < -5.0e-2:
+            raise ValueError(
+                f"The sample reaching the surface at {surface_time} Ma would start "
+                f"{-depth / kilo2base(1):.2f} km above the model surface, so it "
+                "cannot be exhumed to the surface. Check the erosion model "
+                "parameters."
+            )
+        if depth > max_depth and not (fixed_moho and moho_depth <= max_depth):
+            raise ValueError(
+                f"The sample reaching the surface at {surface_time} Ma would start "
+                f"{(depth - max_depth) / kilo2base(1):.2f} km below the base of the model "
+                f"({max_depth / kilo2base(1):.1f} km). Increase the model thickness "
+                "(length) or reduce the exhumation magnitude."
+            )
+
+
+def check_measured_ages(params: dict) -> None:
+    """Checks that each measured age given as a parameter has a corresponding standard
+    deviation.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+
+    Raises
+    ------
+    ValueError
+        If the numbers of measured ages and standard deviations differ for any
+        age type.
+    """
+    for age_type in ["ahe", "aft", "zhe", "zft"]:
+        n_ages = len(params[f"obs_{age_type}"])
+        n_stdevs = len(params[f"obs_{age_type}_stdev"])
+        if n_ages != n_stdevs:
+            raise ValueError(
+                "Each measured age needs a standard deviation, but "
+                f"obs_{age_type} has {n_ages} value(s) and obs_{age_type}_stdev "
+                f"has {n_stdevs}."
+            )
+
+
+def check_erosion_start_time(params: dict) -> None:
+    """Checks that erosion starts before the end of the model.
+
+    For the erosion models with an erosion start time (ero_type 3 uses ero_option3,
+    ero_types 4 and 5 use ero_option4), erosion must start before the end of the
+    model. Otherwise, no erosion would occur.
+
+    Parameters
+    ----------
+    params : dict
+        Dictionary of model parameter values.
+
+    Raises
+    ------
+    ValueError
+        If the erosion start time is not before the end of the model.
+    """
+    ero_type = params["ero_type"]
+    if isinstance(ero_type, (list, tuple)):
+        ero_type = ero_type[0]
+    start_options = {3: "ero_option3", 4: "ero_option4", 5: "ero_option4"}
+    option = start_options.get(int(ero_type))
+    if option is not None and params[option] >= params["t_total"]:
+        raise ValueError(
+            f"Erosion for ero_type {ero_type} must start before the end of "
+            f"the model, but the erosion start time ({option} = {params[option]} Myr) "
+            f"is not less than the model duration (time = {params['t_total']} Myr)."
+        )
+
+
+def calculate_num_steps(total_time: float, dt: float, tol: float = 1.0e-6) -> int:
+    """Returns the number of time steps of length dt needed to cover total_time.
+
+    If dt divides evenly into total_time (within a relative tolerance of tol time steps),
+    that number of steps is returned. Otherwise, the number is rounded up so the steps
+    cover the full duration.
+    """
+    ratio = total_time / dt
+    if abs(ratio - round(ratio)) <= tol:
+        return int(round(ratio))
+    return int(np.ceil(ratio))
 
 
 def run_model(params):
     # Say hello
-    if not params["batch_mode"]:
+    if params["verbose"] >= 1:
         print(f"{23 * '-'} Forward model execution started {24 * '-'}")
-        exec_start = time.time()
+    exec_start = time.time()
 
     # Define working directory
     wd = Path.cwd()
 
-    # Set flags if using batch mode (or not)
-    if params["batch_mode"]:
-        params["echo_info"] = False
-        params["echo_thermal_info"] = False
-        params["echo_ages"] = False
-        params["plot_results"] = False
+    # Check the model inputs
+    check_measured_ages(params)
+    check_erosion_start_time(params)
 
+    # Output files for individual models are not written for inversions in prep_model()
+    # (see disable_output_for_inversions())
     write_tt_history = params["write_tt_history"]
     write_ttdp_history = params["write_ttdp_history"]
     write_track_lengths = params["write_ft_lengths"]
-    if params["inverse_mode"]:
-        # Only allow tT histories and track lengths to be saved to file in forward and batch modes
-        write_tt_history = False
-        write_ttdp_history = False
-        write_track_lengths = False
 
     # Conversion factors and unit conversions
     max_depth = kilo2base(params["max_depth"])
@@ -4127,8 +5004,18 @@ def run_model(params):
     # Calculate node spacing
     dx = max_depth / (params["nx"] - 1)  # m
 
-    # Calculate time step
-    nt = int(np.floor(t_total / dt))  # -
+    # Calculate number of time steps
+    # Adjust the time step slightly if needed so that nt * dt = t_total
+    nt = calculate_num_steps(t_total, dt)
+    if not np.isclose(nt * dt, t_total, rtol=0.0, atol=1.0e-6 * dt):
+        dt_adjusted = t_total / nt
+        warnings.warn(
+            f"Time step adjusted from {dt / yr2sec(1):.4f} to "
+            f"{dt_adjusted / yr2sec(1):.4f} years so that the model duration is a whole "
+            f"number of time steps ({nt}).",
+            stacklevel=2,
+        )
+        dt = dt_adjusted
 
     # Create arrays to hold temperature fields
     temp_new = np.zeros(params["nx"])
@@ -4220,10 +5107,11 @@ def run_model(params):
     # Set initial exhumation velocity
     vx_init[:] = mmyr2ms(params["vx_init"])
 
-    # Set number of passes needed based on erosion model type
-    # Types 1-7 need only 1 pass
-    if params["ero_type"] < 8:
-        num_pass = 1
+    # Set number of passes through the time loop
+    # All current erosion model types need only 1 pass. A second pass may be added
+    # in the future (e.g., a first pass to define the erosion history in models
+    # coupled to a surface process model and a second to calculate ages).
+    num_pass = 1
 
     # Create array of plot times
     t_plots = myr2sec(np.array(params["t_plots"]))
@@ -4280,9 +5168,11 @@ def run_model(params):
     else:
         fault_depth = 0.0
 
-    # Calculate explicit model stability conditions
+    # Calculate explicit model stability conditions at the start, checked also during
+    # time stepping
     cond_stab = 0.0
     adv_stab = 0.0
+    vx_max_checked = abs(vx_max)
     if params["solution_type"] == 1:
         cond_stab, adv_stab = calculate_explicit_stability(
             vx_max,
@@ -4300,7 +5190,7 @@ def run_model(params):
         )
 
     # Echo model info if requested
-    if params["echo_info"]:
+    if params["verbose"] >= 1 and params["echo_info"]:
         echo_model_info(
             dx,
             nt,
@@ -4315,6 +5205,13 @@ def run_model(params):
             cond_crit=0.5,
             adv_crit=0.5,
         )
+
+    # Default: track a single particle that reaches the surface at 0 Ma.
+    # Overwritten below when ages are calculated from data files or past ages.
+    surface_times_ma = np.array([0.0])
+
+    # Flag for whether measured ages are available (set when ages are calculated)
+    have_obs_ages = False
 
     if params["calc_ages"]:
         num_file_ages = 0
@@ -4350,6 +5247,12 @@ def run_model(params):
             obs_zero_depo_indices = np.where(obs_depo_age_file <= eps)[0]
             obs_nz_depo_indices = np.where(obs_depo_age_file > eps)[0]
             obs_unique_depo_ages = np.unique(obs_depo_age_file[obs_nz_depo_indices])
+            if np.any(obs_unique_depo_ages >= params["t_total"]):
+                raise ValueError(
+                    f"Depositional ages in the age data file must be younger than the "
+                    f"model starting time ({params['t_total']} Ma), but the oldest depositional age is "
+                    f"{obs_unique_depo_ages.max()} Ma."
+                )
 
             # Create list of indices for samples with nonzero depositional ages
             obs_ahe_depo_indices = np.intersect1d(obs_ahe_indices, obs_nz_depo_indices)
@@ -4364,7 +5267,7 @@ def run_model(params):
             # obs_zhe_indices = np.intersect1d(obs_zhe_indices, obs_zero_depo_indices)
             # obs_zft_indices = np.intersect1d(obs_zft_indices, obs_zero_depo_indices)
 
-            if params["debug"]:
+            if params["verbose"] >= 2:
                 print(f"\n{num_file_ages} ages read from data file.")
 
         # Create array of past ages at which ages should be calculated, if not zero
@@ -4387,15 +5290,22 @@ def run_model(params):
             surface_times_ma[:-1] = np.sort(obs_unique_depo_ages)[::-1]
         else:
             if params["past_age_increment"] > 0.0:
-                n_steps = int(
-                    np.floor(params["t_total"] / params["past_age_increment"])
+                # Surface times every past_age_increment from the present day back
+                # to (but not including) the start of the model, oldest first
+                n_surface_times = calculate_num_steps(
+                    params["t_total"], params["past_age_increment"]
                 )
-                surface_times_ma = np.linspace(
-                    0.0,
-                    params["t_total"] - params["past_age_increment"],
-                    num=n_steps,
-                    endpoint=True,
-                    dtype=float,
+                if n_surface_times < 2:
+                    warnings.warn(
+                        f"Past age increment ({params['past_age_increment']} Myr) is "
+                        f"not less than the model duration ({params['t_total']} Myr). "
+                        "Only present-day ages will be calculated.",
+                        stacklevel=2,
+                    )
+                # Round to 4 decimal places to avoid floating-point error in the
+                # times (e.g., 0.30000000000000004 Ma) and output filenames
+                surface_times_ma = np.round(
+                    params["past_age_increment"] * np.arange(n_surface_times), 4
                 )
                 surface_times_ma = np.flip(surface_times_ma)
             else:
@@ -4410,14 +5320,15 @@ def run_model(params):
     vx_pts = np.zeros(len(surface_times_ma))
 
     # Create empty numpy arrays for depth, temperature, and time histories
-    nt_surf_times = np.zeros(len(surface_times_ma))
+    nt_surf_times = np.zeros(len(surface_times_ma), dtype=int)
     for i in range(len(surface_times_ma)):
         time_inc_now = myr2sec(params["t_total"] - surface_times_ma[i])
-        nt_now = int(np.floor(time_inc_now / dt))
-        depth_hists.append(np.zeros(nt_now))
-        pressure_hists.append(np.zeros(nt_now))
-        temp_hists.append(np.zeros(nt_now))
-        time_hists.append(np.zeros(nt_now))
+        nt_now = min(calculate_num_steps(time_inc_now, dt), nt)
+        # Histories include the initial state plus the state after each time step
+        depth_hists.append(np.zeros(nt_now + 1))
+        pressure_hists.append(np.zeros(nt_now + 1))
+        temp_hists.append(np.zeros(nt_now + 1))
+        time_hists.append(np.zeros(nt_now + 1))
         nt_surf_times[i] = nt_now
 
     # Calculate mantle adiabat (or fill with dummy values)
@@ -4431,6 +5342,50 @@ def run_model(params):
     else:
         adiabat_m = 0.0
         temp_adiabat = params["temp_adiabat_ref"]
+    # Mantle adiabat at the nodes, used to find the LAB depth
+    temp_adiabat_nodes = params["temp_adiabat_ref"] + (x - max_depth) * adiabat_m
+
+    # Compare the basal and mantle adiabat reference temperatures for models that
+    # include mantle lithosphere
+    has_mantle_lithosphere = moho_depth_init < max_depth
+    if (not has_mantle_lithosphere) and (params["removal_fraction"] > 0.0):
+        raise ValueError(
+            "Mantle lithosphere removal requires a model that includes mantle "
+            "lithosphere, but the initial Moho depth (init_moho_depth) is at or "
+            "below the base of the model (length)."
+        )
+    base_at_adiabat = np.isclose(params["temp_base"], params["temp_adiabat_ref"])
+    cool_base = (not base_at_adiabat) and (
+        params["temp_base"] < params["temp_adiabat_ref"]
+    )
+    if has_mantle_lithosphere and not base_at_adiabat:
+        if cool_base:
+            message = (
+                "The basal temperature (temp_base) is below the reference mantle "
+                "adiabat temperature at the base of the model (temp_adiabat_ref). "
+                "This suggests the model does not include the full thickness of "
+                "the mantle lithosphere, so the lithosphere-asthenosphere boundary "
+                "will be below the base of the model."
+            )
+            if params["removal_fraction"] > 0.0:
+                message += (
+                    " Removed mantle lithosphere will be replaced by asthenosphere "
+                    "following the mantle adiabat temperature, although the model "
+                    "design does not include the lithosphere-asthenosphere boundary."
+                )
+        else:
+            message = (
+                "The basal temperature (temp_base) exceeds the reference mantle "
+                "adiabat temperature at the base of the model (temp_adiabat_ref). "
+                "This implies the lower part of the model is asthenosphere."
+            )
+            if params["bc_type"] == 1:
+                message += (
+                    " Normally, the basal temperature is set equal to the mantle "
+                    "adiabat temperature (temp_base = temp_adiabat_ref) when using a "
+                    "fixed basal temperature boundary condition."
+                )
+        warnings.warn(message, stacklevel=2)
 
     # Create material property arrays
     rho = np.ones(len(x)) * params["rho_crust"]
@@ -4448,21 +5403,17 @@ def run_model(params):
     alphav[x > moho_depth] = params["alphav_mantle"]
 
     # Generate initial temperature field
-    if not params["batch_mode"]:
+    if params["verbose"] >= 1:
         print("")
         print("--- Calculating initial thermal model ---")
         print("")
 
-    # Create the empty (zero) coefficient and right hand side arrays for temperature calculations
-    a_matrix = np.zeros(
-        (params["nx"], params["nx"])
-    )  # 2-dimensional array, ny rows, ny columns
+    # Create the empty (zero) right hand side array for temperature calculations
     b_vector = np.zeros(params["nx"])
 
     temp_init = temp_ss_implicit(
         params["nx"],
         dx,
-        a_matrix,
         b_vector,
         params["temp_surf"],
         params["temp_base"],
@@ -4475,7 +5426,7 @@ def run_model(params):
     # Apply intrusion to initial thermal field, if applicable
     if (intrusion.start_time <= 0.0) and (intrusion.duration > 0.0):
         apply_intrusion(intrusion=intrusion, x=x, model_temperatures=temp_init)
-    interp_temp_init = interp1d(x, temp_init)
+    interp_temp_init = linear_interpolator(x, temp_init)
     init_moho_temp = interp_temp_init(moho_depth)
 
     # Calculate initial heat flow
@@ -4508,25 +5459,37 @@ def run_model(params):
         max_depth,
     )
 
+    # Find initial LAB depth. Mantle lithosphere removal at the start of the model
+    # replaces the removed mantle lithosphere with asthenosphere.
+    if removal_thickness > 0.0:
+        init_lab_depth = max_depth - removal_thickness
+    else:
+        init_lab_depth = find_lab_depth(x, temp_init, temp_adiabat_nodes, moho_depth)
+
     # Echo thermal model values
-    if params["echo_thermal_info"]:
+    if params["verbose"] >= 1 and params["echo_thermal_info"]:
         print(f"- Initial surface heat flow: {init_heat_flow:.1f} mW/m^2")
         print(f"- Initial Moho temperature: {init_moho_temp:.1f}°C")
         print(f"- Initial Moho depth: {params['init_moho_depth']:.1f} km")
-        print(
-            f"- Initial LAB depth: {(max_depth - removal_thickness) / kilo2base(1):.1f} km"
-        )
+        print(f"- Initial LAB depth: {format_lab_depth(init_lab_depth, max_depth)}")
         print(f"- Initial Peclet number: {init_peclet:.2f}")
         print(f"- Initial dimensionless heat production: {init_nd_hp:.2f}")
 
     # Create arrays to store elevation history
+    # (the elevation at the start of the model is updated below, after any mantle
+    # lithosphere removal at the start of the model)
     elev_list = []
     time_list = []
     elev_list.append(0.0)
     time_list.append(0.0)
 
-    # Create list to store LAB depths
+    # Create list to store LAB depths (at the same times as the elevations)
     lab_depths = []
+
+    # Initialize variable to store max difference between the mantle adiabat and the
+    # basal temperature when using a basal heat flux boundary condition
+    # (positive if below the adiabat temperature)
+    max_base_adiabat_diff = 0.0
 
     # Calculate initial densities
     density_init = update_density(rho, alphav, temp_init)
@@ -4553,33 +5516,28 @@ def run_model(params):
     if (params["removal_fraction"] > 0.0) and (params["removal_start_time"] < 1e-6):
         for ix in range(params["nx"]):
             if x[ix] > (max_depth - removal_thickness):
-                temp_prev[ix] = params["temp_base"] + (x[ix] - max_depth) * adiabat_m
+                temp_prev[ix] = (
+                    params["temp_adiabat_ref"] + (x[ix] - max_depth) * adiabat_m
+                )
         delaminated = True
 
     # Calculate model times when particles reach surface
     surface_times = myr2sec(params["t_total"] - surface_times_ma)
 
-    # Assign basal boundary condition for implicit and Crank-Nicolson solutions
-    # NOTE: This assumes the boundary conditions do NOT change with time
-    # FIXME: Should handle cases where b/cs change somehow...
+    # Assign boundary conditions for implicit and Crank-Nicolson solutions
+    # NOTE: The basal heat flux boundary condition depends on the conductivity at
+    # the base of the model, so it is also updated at each time step
+    surface_row, basal_row = define_bc_rows(params["bc_type"])
+
     # Constant surface temperature
-    a_matrix[0, 0] = 1
     b_vector[0] = params["temp_surf"]
 
     if params["bc_type"] == 1:
         # Assign constant basal temperature
-        a_matrix[-1, -1] = 1
         b_vector[-1] = params["temp_base"]
     elif params["bc_type"] == 2:
         # Assign constant basal heat flux
-        a_matrix[-1, -3] = 1.0
-        a_matrix[-1, -2] = -4.0
-        a_matrix[-1, -1] = 3.0
         b_vector[-1] = 2 * milli2base(params["flux_base"]) * dx / k[-1]
-    else:
-        raise ValueError(
-            f"Bad boundary condition type: {params['bc_type']}. Must be 1 or 2."
-        )
 
     # Loop over number of required passes
     for j in range(num_pass):
@@ -4599,7 +5557,7 @@ def run_model(params):
             for ix in range(params["nx"]):
                 if x[ix] > (max_depth - removal_thickness):
                     temp_prev[ix] = (
-                        params["temp_base"] + (x[ix] - max_depth) * adiabat_m
+                        params["temp_adiabat_ref"] + (x[ix] - max_depth) * adiabat_m
                     )
                 else:
                     temp_prev[ix] = temp_init[ix]
@@ -4619,7 +5577,7 @@ def run_model(params):
         )
 
         # Calculate initial densities
-        rho, cp, k, heat_prod, lab_depth = update_materials(
+        rho, cp, k, heat_prod, alphav, lab_depth = update_materials(
             x,
             xstag,
             moho_depth,
@@ -4636,25 +5594,40 @@ def run_model(params):
             kilo2base(params["heat_prod_decay_depth"]),
             micro2base(params["heat_prod_mantle"]),
             heat_prod,
+            params["alphav_crust"],
+            params["alphav_mantle"],
+            alphav,
             temp_adiabat,
+            temp_adiabat_nodes,
             temp_prev,
             params["k_a"],
-            delaminated,
-            params["removal_fraction"],
         )
         elev_init = calculate_isostatic_elevation(
             density_init, x, dx, moho_depth, params["rho_a"], max_depth
         )
 
-        lab_depths.append(lab_depth)
+        # Store initial LAB depth and the surface elevation at the start of the
+        # model. The elevations are relative to the elevation for the initial
+        # (steady-state) temperatures, so the elevation at the start of the model
+        # differs from zero only if mantle lithosphere is removed at the start.
+        if j == 0:
+            lab_depths.append(lab_depth)
+            density_start = update_density(rho, alphav, temp_prev)
+            elev_list[0] = (
+                calculate_isostatic_elevation(
+                    density_start, x, dx, moho_depth, params["rho_a"], max_depth
+                )
+                - elev_init
+            )
 
         # Find starting depth if using only a one-pass erosion type
         if num_pass == 1:
-            # Loop over all times and use -dt to run erosion model backwards
+            # Loop over all times and increment time backwards to run erosion model
+            # in reverse
             # TODO: Make this a function???
-            while curtime > 0.0:
-                # Increment current time
-                curtime -= dt
+            while idx < nt:
+                # Calculate current time (start of the time step being reversed)
+                curtime = (nt - 1 - idx) * dt
 
                 # Find particle velocities and move incrementally to starting depths
                 vx_pts, vx, vx_max, fault_depth = calculate_erosion_rate(
@@ -4669,7 +5642,9 @@ def run_model(params):
                     fw_reference_frame,
                     mmyr2ms(params["mantle_velocity"]),
                 )
-                move_particles = surface_times >= curtime
+                # Only move particles that have not yet reached the surface, i.e.,
+                # whose surface time is after the start of this time step
+                move_particles = (nt - 1 - idx) < nt_surf_times
                 depths[move_particles] -= vx_pts[move_particles] * -dt
                 # Store exhumation velocity history for particle reaching surface at 0 Ma
                 vx_hist[idx] = vx_pts[-1]
@@ -4700,7 +5675,7 @@ def run_model(params):
                                 params["ero_option1"]
                             )
                             # Print starting depths if debugging is on
-                            if params["debug"]:
+                            if params["verbose"] >= 2:
                                 print(f"Calculated starting depth {i}: {depths[i]} m")
                     # Add tectonic erosional thickness for tectonic exhumation (ero_type 5)
                     if params["ero_type"] == 5:
@@ -4708,8 +5683,13 @@ def run_model(params):
                             params["ero_option1"]
                         )
                         # Print starting depths if debugging is on
-                        if params["debug"]:
+                        if params["verbose"] >= 2:
                             print(f"Calculated starting depth {i}: {depths[i]} m")
+
+            # Check that the tracked samples start within the model
+            check_starting_depths(
+                depths, surface_times_ma, max_depth, params["fixed_moho"], moho_depth
+            )
 
             # Reset loop variables
             curtime = 0.0
@@ -4770,7 +5750,9 @@ def run_model(params):
                     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 8))
                 else:
                     fig, ax1 = plt.subplots(1, 1, figsize=(6, 8))
-                if t_plots.max() < t_total - 1.0:
+                # There are no plot times if a single plot time increment (t_plots)
+                # is greater than the model duration
+                if len(t_plots) == 0 or t_plots.max() < t_total - 1.0:
                     # Add an extra color for the final temperature if it is not in the
                     # list of times for plotting
                     colors = plt.cm.viridis_r(np.linspace(0, 1, len(t_plots) + 1))
@@ -4785,24 +5767,51 @@ def run_model(params):
                 if params["plot_density"]:
                     ax2.plot(density_init, -x / 1000, "k-", label=time_label)
 
-        if not params["batch_mode"]:
+        if params["verbose"] >= 1:
+            # Only show the pass number if there is more than one pass
+            if num_pass > 1:
+                pass_text = f" (Pass {j + 1}/{num_pass})"
+            else:
+                pass_text = ""
             print("")
-            print(
-                f"--- Calculating transient thermal model (Pass {j + 1}/{num_pass}) ---"
-            )
+            print(f"--- Calculating transient thermal model{pass_text} ---")
             print("")
 
-        # Start main time loop
-        while curtime < t_total:
-            if not params["batch_mode"]:
-                print(
-                    f"- Step {idx + 1:5d} of {nt} (Time: {curtime / myr2sec(1):5.1f} Myr, Erosion rate: {vx / mmyr2ms(1):5.2f} mm/yr)\r",
-                    end="",
+        # Create progress bar for time steps (standard output level only)
+        # Disabled for verbose = 2, where per-step debug output would break up the bar
+        pbar = tqdm(
+            total=nt,
+            ncols=80,
+            bar_format="{percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}{postfix}]",
+            disable=params["verbose"] != 1,
+        )
+
+        # Store initial particle states (model time 0) as the first history points
+        if j == num_pass - 1:
+            interp_temp_start = linear_interpolator(x, temp_prev)
+            density_start = update_density(rho, alphav, temp_prev)
+            interp_pressure_start = linear_interpolator(
+                x, calculate_pressure(density_start, dx)
+            )
+            for i in range(len(surface_times_ma)):
+                time_hists[i][0] = 0.0
+                depth_hists[i][0] = depths[i]
+                temp_hists[i][0], pressure_hists[i][0] = get_particle_temp_and_pressure(
+                    depths[i],
+                    moho_depth,
+                    params["fixed_moho"],
+                    params["temp_surf"],
+                    interp_temp_start,
+                    interp_pressure_start,
                 )
-            elif not params["inverse_mode"]:
-                # Print progress dot if using batch model. 1 dot = 10%
-                if (idx + 1) % round(nt / 10, 0) == 0:
-                    print(".", end="", flush=True)
+
+        # Start main time loop
+        while idx < nt:
+            if not pbar.disable:
+                pbar.set_postfix_str(
+                    f"t={curtime / myr2sec(1):5.2f} Myr, erosion rate={vx / mmyr2ms(1):4.2f} mm/yr",
+                    refresh=False,
+                )
 
             # Modify temperatures and material properties for ero_types 4 and 5
             if ((params["ero_type"] == 4) or (params["ero_type"] == 5)) and (
@@ -4834,7 +5843,7 @@ def run_model(params):
                                 >= kilo2base(params["ero_option1"])
                             ):
                                 depths[i] += kilo2base(params["ero_option1"])
-                                if params["debug"]:
+                                if params["verbose"] >= 2:
                                     print(
                                         f"Adjusted depth of particle {i}, reaching surface at {surface_times_ma[i]} Ma: {depths[i]} m"
                                     )
@@ -4842,7 +5851,7 @@ def run_model(params):
                         if params["ero_type"] == 5:
                             depths[i] -= kilo2base(params["ero_option1"])
                             # Print adjusted depth if debugging is on
-                            if params["debug"]:
+                            if params["verbose"] >= 2:
                                 print(
                                     f"Adjusted depth of particle {i}, reaching surface at {surface_times_ma[i]} Ma: {depths[i]} m"
                                 )
@@ -4879,7 +5888,8 @@ def run_model(params):
                     for ix in range(params["nx"]):
                         if x[ix] > (max_depth - removal_thickness):
                             temp_prev[ix] = (
-                                params["temp_base"] + (x[ix] - max_depth) * adiabat_m
+                                params["temp_adiabat_ref"]
+                                + (x[ix] - max_depth) * adiabat_m
                             )
                     if curtime / myr2sec(1) > params["removal_end_time"]:
                         delaminated = True
@@ -4894,7 +5904,7 @@ def run_model(params):
                 )
 
             # Update material properties
-            rho, cp, k, heat_prod, lab_depth = update_materials(
+            rho, cp, k, heat_prod, alphav, lab_depth = update_materials(
                 x,
                 xstag,
                 moho_depth,
@@ -4911,12 +5921,53 @@ def run_model(params):
                 kilo2base(params["heat_prod_decay_depth"]),
                 micro2base(params["heat_prod_mantle"]),
                 heat_prod,
+                params["alphav_crust"],
+                params["alphav_mantle"],
+                alphav,
                 temp_adiabat,
+                temp_adiabat_nodes,
                 temp_prev,
                 params["k_a"],
-                delaminated,
-                params["removal_fraction"],
             )
+
+            # Check whether the basal temperature is below the mantle adiabat temperature
+            # for basal flux BC
+            if params["bc_type"] == 2:
+                max_base_adiabat_diff = max(
+                    max_base_adiabat_diff, temp_adiabat_nodes[-1] - temp_prev[-1]
+                )
+
+            # Update the basal heat flux boundary condition for the implicit and
+            # Crank-Nicolson solutions using the current conductivity at the base
+            if params["bc_type"] == 2:
+                b_vector[-1] = 2 * milli2base(params["flux_base"]) * dx / k[-1]
+
+            # Check the explicit solution stability if the velocity is larger than
+            # any velocity checked so far
+            if params["solution_type"] == 1:
+                vx_step_max = np.abs(vx_array).max()
+                if vx_step_max > vx_max_checked:
+                    try:
+                        calculate_explicit_stability(
+                            vx_step_max,
+                            params["k_crust"],
+                            params["rho_crust"],
+                            params["cp_crust"],
+                            params["k_mantle"],
+                            params["rho_mantle"],
+                            params["cp_mantle"],
+                            params["k_a"],
+                            dt,
+                            dx,
+                            cond_crit=0.5,
+                            adv_crit=0.5,
+                        )
+                    except UnstableSolutionError as e:
+                        raise UnstableSolutionError(
+                            f"{e} Velocity of {vx_step_max / mmyr2ms(1):.2f} mm/yr "
+                            f"at {curtime / myr2sec(1):.2f} Myr."
+                        ) from None
+                    vx_max_checked = vx_step_max
 
             # Calculate updated temperatures
             if params["solution_type"] == 1:
@@ -4941,7 +5992,8 @@ def run_model(params):
                     params["nx"],
                     dx,
                     dt,
-                    a_matrix,
+                    surface_row,
+                    basal_row,
                     b_vector,
                     temp_prev,
                     vx_array,
@@ -4955,7 +6007,8 @@ def run_model(params):
                     params["nx"],
                     dx,
                     dt,
-                    a_matrix,
+                    surface_row,
+                    basal_row,
                     b_vector,
                     temp_prev,
                     vx_array,
@@ -4969,7 +6022,7 @@ def run_model(params):
                     f"Bad solution type: {params['solution_type']}. Must be 1, 2 or 3."
                 )
             # Calculate maximum temperature difference if using debug output
-            if params["debug"]:
+            if params["verbose"] >= 2:
                 max_temp_diff = abs(temp_prev - temp_new).max()
 
             # Store new temperatures for next temperature calculation
@@ -4979,7 +6032,8 @@ def run_model(params):
             density_new = update_density(rho, alphav, temp_new)
 
             # Store current LAB depth
-            lab_depths.append(lab_depth - moho_depth)
+            if j == 0:
+                lab_depths.append(lab_depth)
 
             # Calculate model mass for isostasy
             elev = calculate_isostatic_elevation(
@@ -4991,6 +6045,12 @@ def run_model(params):
                 # Update Moho depth to use hanging wall Moho for hw in erosion type 7
                 if (params["ero_type"] == 7) and (not fw_reference_frame):
                     vx_moho = np.interp(float(fault_depth - dx), x, vx_array)
+                # For crustal uplift, the velocity switches from the crustal velocity
+                # to the mantle velocity across the Moho. The Moho velocity is equal
+                # to the velocity at the deepest node in the crust unless fixed_moho
+                # is used.
+                elif params["crustal_uplift"]:
+                    vx_moho = vx_array[x <= moho_depth][-1]
                 else:
                     vx_moho = np.interp(float(moho_depth), x, vx_array)
                 moho_depth -= vx_moho * dt
@@ -5003,18 +6063,19 @@ def run_model(params):
                     vx_intrusion = np.interp(intrusion.base_depth, x, vx_array)
                 intrusion.base_depth -= vx_intrusion * dt
 
-            # Store tracked surface elevations and current time
+            # Store tracked surface elevations and the time at the end of this time
+            # step (curtime is the time at the start of the time step)
             if j == 0:
                 elev_list.append(elev - elev_init)
-                time_list.append(curtime / myr2sec(1.0))
+                time_list.append((idx + 1) * dt / myr2sec(1.0))
 
             # Save Temperature, depth, and pressure histories
             if j == num_pass - 1:
                 # Create temperature interpolation function
-                interp_temp_new = interp1d(x, temp_new)
+                interp_temp_new = linear_interpolator(x, temp_new)
                 # Calculate lithostatic pressure
                 pressure = calculate_pressure(density_new, dx)
-                interp_pressure = interp1d(x, pressure)
+                interp_pressure = linear_interpolator(x, pressure)
 
                 # Find particle velocities and move incrementally toward surface
                 # Note: This does NOT update the fault depth!
@@ -5031,39 +6092,31 @@ def run_model(params):
                     mmyr2ms(params["mantle_velocity"]),
                 )
                 # Determine which particle positions to update
-                move_particles = surface_times >= curtime
+                # Only move particles that have not yet reached the surface
+                move_particles = idx < nt_surf_times
                 depths[move_particles] -= vx_pts[move_particles] * dt
 
                 # Loop over all times when particles reach the surface
                 for i in range(len(surface_times_ma)):
-                    if curtime < myr2sec(params["t_total"] - surface_times_ma[i]):
-                        # Store depth and time histories
-                        depth_hists[i][idx] = depths[i]
-                        time_hists[i][idx] = curtime
-
-                        # Store temperature histories
-                        # Check whether point is within 10 cm of the surface
-                        if abs(depths[i]) <= 5.0e-2:
-                            temp_hists[i][idx] = 0.0
-                        # Check whether point is below the Moho for fixed-moho models
-                        # If so, set temperature to Moho temperature
-                        elif depths[i] > moho_depth and params["fixed_moho"]:
-                            temp_hists[i][idx] = interp_temp_new(moho_depth)
-                        # Otherwise, record temperature at current depth
-                        else:
-                            temp_hists[i][idx] = interp_temp_new(depths[i])
-
-                        # Store pressure history
-                        # Check whether point is within 10 cm of the surface
-                        if abs(depths[i]) <= 5.0e-2:
-                            pressure_hists[i][idx] = 0.0
-                        elif depths[i] > moho_depth and params["fixed_moho"]:
-                            pressure_hists[i][idx] = interp_pressure(moho_depth)
-                        else:
-                            pressure_hists[i][idx] = interp_pressure(depths[i])
+                    if idx < nt_surf_times[i]:
+                        # Store state at the end of this time step
+                        # (index 0 holds the initial state)
+                        ih = idx + 1
+                        depth_hists[i][ih] = depths[i]
+                        time_hists[i][ih] = (idx + 1) * dt
+                        temp_hists[i][ih], pressure_hists[i][ih] = (
+                            get_particle_temp_and_pressure(
+                                depths[i],
+                                moho_depth,
+                                params["fixed_moho"],
+                                params["temp_surf"],
+                                interp_temp_new,
+                                interp_pressure,
+                            )
+                        )
 
                         # Print array values if debugging is on
-                        if params["debug"]:
+                        if params["verbose"] >= 2:
                             print("")
                             print(
                                 f"Current time: {curtime} s ({curtime / myr2sec(1):.2f} Myr)"
@@ -5072,16 +6125,16 @@ def run_model(params):
                                 f"Time span for surface time {i}: {myr2sec(params['t_total'] - surface_times_ma[i]):.2f} s ({params['t_total'] - surface_times_ma[i]} Myr)"
                             )
                             print(
-                                f"Depth for surface time {i}: {depth_hists[i][idx] / kilo2base(1):.2f} km"
+                                f"Depth for surface time {i}: {depth_hists[i][idx + 1] / kilo2base(1):.2f} km"
                             )
                             print(
-                                f"Pressure for surface time {i}: {pressure_hists[i][idx] * micro2base(1):.2f} MPa"
+                                f"Pressure for surface time {i}: {pressure_hists[i][idx + 1] * micro2base(1):.2f} MPa"
                             )
                             print(
-                                f"Time for surface time {i}: {time_hists[i][idx] / myr2sec(1):.2f} Myr"
+                                f"Time for surface time {i}: {time_hists[i][idx + 1] / myr2sec(1):.2f} Myr"
                             )
                             print(
-                                f"Temp for surface time {i}: {temp_hists[i][idx]:.1f} °C"
+                                f"Temp for surface time {i}: {temp_hists[i][idx + 1]:.1f} °C"
                             )
 
                 if params["plot_results"] and params["watch_it_exhume"]:
@@ -5096,8 +6149,8 @@ def run_model(params):
 
                         # Update thermal history plot
                         thist_line.set_data(
-                            (t_total - time_hists[-1][:idx]) / myr2sec(1.0),
-                            temp_hists[-1][:idx],
+                            (t_total - time_hists[-1][: idx + 2]) / myr2sec(1.0),
+                            temp_hists[-1][: idx + 2],
                         )
 
                         # Rescale axes
@@ -5124,7 +6177,7 @@ def run_model(params):
                         )
                         ax1_anim.legend()
 
-            if params["debug"]:
+            if params["verbose"] >= 2:
                 print(
                     f"Maximum temp difference at time {curtime / myr2sec(1):.4f} Myr: {max_temp_diff:.4f} °C"
                 )
@@ -5144,8 +6197,11 @@ def run_model(params):
             )
 
             # Update current time and index
-            curtime += dt
+            # Current time is calculated from the step index to avoid accumulating
+            # floating-point error
+            curtime = (idx + 1) * dt
             idx += 1
+            pbar.update(1)
 
             # Update erosion rate (and fault depth when it applies)
             vx_array, vx, vx_max, fault_depth = calculate_erosion_rate(
@@ -5189,18 +6245,36 @@ def run_model(params):
                             plotidx += 1
                             # tplot = t_plots[plotidx]
 
-        if not params["batch_mode"]:
-            print("")
+        # Close progress bar
+        pbar.close()
 
     if params["watch_it_exhume"]:
         plt.ioff()
         # plt.show()
 
+    # Warn if the basal temperature fell below the mantle adiabat with a basal heat
+    # flux in models where the base of the model started at or above the adiabat.
+    # Differences of 5 °C or less are ignored. Warnings are not given for inversions,
+    # where they would be repeated for each model.
+    base_threshold = 5.0
+    if (
+        has_mantle_lithosphere
+        and (not cool_base)
+        and (max_base_adiabat_diff > base_threshold)
+        and (not params["inverse_mode"])
+    ):
+        warnings.warn(
+            "The temperature at the base of the model fell up to "
+            f"{max_base_adiabat_diff:.1f} °C below the mantle adiabat, so the LAB "
+            "was below the base of the model at those times.",
+            stacklevel=2,
+        )
+
     # Calculate final densities
     density_new = update_density(rho, alphav, temp_new)
 
     # Calculate final Moho temperature and heat flow
-    interp_temp_new = interp1d(x, temp_new)
+    interp_temp_new = linear_interpolator(x, temp_new)
     final_moho_temp = interp_temp_new(moho_depth)
     final_heat_flow = calculate_heat_flow(temp_new, k, dx)
 
@@ -5212,21 +6286,34 @@ def run_model(params):
         max_depth,
     )
 
-    if not params["batch_mode"]:
+    if params["verbose"] >= 1:
         print("")
 
-    if params["echo_thermal_info"]:
+    if params["verbose"] >= 1 and params["echo_thermal_info"]:
         print("")
         print("--- Final thermal model values ---")
         print("")
         print(f"- Final surface heat flow: {final_heat_flow:.1f} mW/m^2")
         print(f"- Final Moho temperature: {final_moho_temp:.1f}°C")
         print(f"- Final Moho depth: {moho_depth / kilo2base(1):.1f} km")
-        print(f"- Final LAB depth: {lab_depth / kilo2base(1):.1f} km")
+        print(f"- Final LAB depth: {format_lab_depth(lab_depth, max_depth)}")
         print(f"- Final Peclet number: {peclet[-1]:.2f}")
         print(f"  - Average for all steps: {peclet.mean():.2f}")
         print(f"  - Range for all steps: {peclet.min():.2f}-{peclet.max():.2f}")
         print(f"- Final dimensionless heat production: {final_nd_hp:.2f}")
+
+    # Write time-temperature(-depth-pressure) histories, if requested
+    write_thermal_histories(
+        params,
+        wd / "csv",
+        surface_times_ma,
+        time_hists,
+        temp_hists,
+        depth_hists,
+        pressure_hists,
+        write_tt_history,
+        write_ttdp_history,
+    )
 
     # Calculate ages
     if params["calc_ages"]:
@@ -5244,15 +6331,10 @@ def run_model(params):
         zft_ages = np.zeros(surf_age_array_size)
         zft_temps = np.zeros(surf_age_array_size)
 
-        # Define string for time-temperature and time-temperature-depth ages
+        # Calculate ages for each tracked particle
         for i in range(surf_age_array_size):
-            # Define tT and tTd filenames
-            if len(surface_times_ma) == 1:
-                file_age_text = ""
-            else:
-                file_age_text = f"_{surface_times_ma[i]}Ma"
-            tt_filename = "time_temp_hist" + file_age_text + ".csv"
-            ttdp_filename = "time_temp_depth_pressure_hist" + file_age_text + ".csv"
+            # Define surface time text for track length filenames
+            file_age_text = get_file_suffix(surface_times_ma, i)
 
             # Calculate ages
             (
@@ -5267,20 +6349,16 @@ def run_model(params):
                 zhe_temps[i],
                 zft_ages[i],
                 zft_temps[i],
+                aft_ftl_dist,
             ) = calculate_ages_and_tcs(
                 params,
                 time_hists[i],
                 temp_hists[i],
                 depth_hists[i],
                 pressure_hists[i],
-                write_tt_history,
-                tt_filename,
-                write_ttdp_history,
-                ttdp_filename,
-                write_track_lengths,
             )
 
-            if params["debug"]:
+            if params["verbose"] >= 2:
                 print("")
                 print(f"--- Predicted ages for cooling history {i} ---")
                 print(
@@ -5292,47 +6370,24 @@ def run_model(params):
                 )
                 print(f"- ZFT age: {zft_ages[i]:.2f} Ma (Tc: {zft_temps[i]:.2f} °C)")
 
-            # Rename and/or move time-temperature history file, if requested
-            # TODO: Make this a function!
-            if write_tt_history:
-                tt_orig = Path(tt_filename)
-                if params["batch_mode"]:
-                    # Rename and move files to batch output directory
-                    tt_newfile = params["model_id"] + "-" + tt_filename
-                    tt_new = tt_orig.rename(wd / "csv" / tt_newfile)
-                else:
-                    tt_new = tt_orig.rename(wd / "csv" / tt_orig)
-
-            # Rename and/or move time-temperature-depth-pressure history file, if requested
-            if write_ttdp_history:
-                ttdp_orig = Path(ttdp_filename)
-                if params["batch_mode"]:
-                    # Rename and move files to batch output directory
-                    ttdp_newfile = params["model_id"] + "-" + ttdp_filename
-                    ttdp_new = ttdp_orig.rename(wd / "csv" / ttdp_newfile)
-                else:
-                    ttdp_new = ttdp_orig.rename(wd / "csv" / ttdp_orig)
-
-            # Move track length file to csv directory
+            # Write track-length distribution to file
             if write_track_lengths:
-                ftl_orig = Path("ft_length.csv")
-                ftl_filename = "ft_length" + file_age_text + ".csv"
-                if params["batch_mode"]:
-                    # Rename and move files to batch output directory
-                    ftl_newfile = params["model_id"] + "-" + ftl_filename
-                    ftl_new = ftl_orig.rename(wd / "csv" / ftl_newfile)
-                else:
-                    ftl_new = ftl_orig.rename(wd / "csv" / ftl_filename)
+                ftl_filename = (
+                    get_file_prefix(params) + "ft_length" + file_age_text + ".csv"
+                )
+                write_ft_length_file(wd / "csv" / ftl_filename, aft_ftl_dist)
 
-        if params["echo_ages"]:
-            print("")
-            print("--- Predicted thermochronometer ages ---")
-            print("")
+        # Print ages (verbose >= 0), with section heading for verbose >= 1
+        if params["verbose"] >= 0 and params["echo_ages"]:
+            if params["verbose"] >= 1:
+                print("")
+                print("--- Predicted thermochronometer ages ---")
+                print("")
             print(
                 f"- AHe age: {corr_ahe_ages[-1]:.2f} Ma (uncorrected age: {ahe_age:.2f} Ma)"
             )
             if params["madtrax_aft"]:
-                print(f"- AFT age: {aft_ages[-1] / 1e6:.2f} Ma (MadTrax)")
+                print(f"- AFT age: {aft_ages[-1]:.2f} Ma (MadTrax)")
             if params["ketch_aft"]:
                 print(f"- AFT age: {aft_ages[-1]:.2f} Ma (Ketcham)")
             print(
@@ -5362,44 +6417,39 @@ def run_model(params):
             pred_data_temps = np.zeros(num_file_ages)
 
             # Loop over all ages in age data file can calculate predicted age equivalents
-            tt_hist_index = -1
-            depo_age_old = 5000.0
+            tt_hist_index = None
             for i in range(len(obs_ages_file)):
-                # Increment time-temperature history index whenever it changes, write new tt-history file
                 depo_age_now = obs_depo_age_file[i]
 
-                if depo_age_now < depo_age_old:
-                    tt_hist_index += 1
+                # Find the thermal history for the particle reaching the surface at
+                # the depositional age of this sample (0 Ma for the present day)
+                matches = np.flatnonzero(
+                    np.isclose(surface_times_ma, depo_age_now, rtol=0.0, atol=1.0e-6)
+                )
+                if len(matches) == 0:
+                    raise ValueError(
+                        f"No thermal history found for the depositional age of "
+                        f"{depo_age_now} Ma (age data file line {i + 1})."
+                    )
+
+                # Extract the time-temperature path whenever the history changes
+                if matches[0] != tt_hist_index:
+                    tt_hist_index = int(matches[0])
 
                     # Extract time-temperature path for this history (youngest point first)
                     time_ma = tt_hist_to_ma(time_hists[tt_hist_index])
-                    write_increment = get_write_increment(params, time_ma)
-                    ti_path = []
-                    te_path = []
-                    for j in range(len(time_ma) - 1, -1, -write_increment):
-                        ti_path.append(time_ma[j])
-                        te_path.append(temp_hists[tt_hist_index][j])
-                    if params["pad_time"] > 0.0:
-                        pad_times = np.arange(
-                            time_ma.max(), time_ma.max() + params["pad_time"] + 0.1, 1.0
-                        )
-                        # Only add padding points older than the oldest point in the
-                        # path, using the temperature of that oldest point
-                        for pad_time in pad_times[pad_times > ti_path[-1]]:
-                            ti_path.append(pad_time)
-                            te_path.append(temp_hists[tt_hist_index][j])
+                    time_path, temp_path = get_tt_path(
+                        params, time_ma, temp_hists[tt_hist_index]
+                    )
 
                     # Calculate time to be added to predicted age
                     extra_depo_time = depo_age_now
 
-                    # Update depositional age reference
-                    depo_age_old = depo_age_now
-
                 if obs_age_type_file[i] == "AHe":
                     # Calculate AHe age
                     _, corr_ahe_age, _, _ = he_ages(
-                        ti_path,
-                        te_path,
+                        time_path,
+                        temp_path,
                         ap_rad=obs_radius_file[i],
                         ap_uranium=obs_u_file[i],
                         ap_thorium=obs_th_file[i],
@@ -5414,7 +6464,7 @@ def run_model(params):
                         np.flip(time_ma),
                         np.flip(temp_hists[tt_hist_index]),
                     )
-                    if params["debug"]:
+                    if params["verbose"] >= 2:
                         print(
                             f"AHe age calculated from file data including depositional age of {depo_age_now:.2f} Ma: {pred_data_ages[i]:.2f} Ma"
                         )
@@ -5430,8 +6480,8 @@ def run_model(params):
                 elif obs_age_type_file[i] == "ZHe":
                     # Calculate ZHe age
                     _, _, _, corr_zhe_age = he_ages(
-                        ti_path,
-                        te_path,
+                        time_path,
+                        temp_path,
                         ap_rad=params["ap_rad"],
                         ap_uranium=params["ap_uranium"],
                         ap_thorium=params["ap_thorium"],
@@ -5445,7 +6495,7 @@ def run_model(params):
                         np.flip(time_ma),
                         np.flip(temp_hists[tt_hist_index]),
                     )
-                    if params["debug"]:
+                    if params["verbose"] >= 2:
                         print(
                             f"ZHe age calculated from file data including depositional age of {depo_age_now:.2f} Ma: {pred_data_ages[i]:.2f} Ma"
                         )
@@ -5472,6 +6522,7 @@ def run_model(params):
 
         depo_ages_in_file = False
         if (num_passed_ages > 0) or (num_file_ages > 0):
+            have_obs_ages = True
             # Create single arrays of ages for misfit calculation
             if ages_from_data_file:
                 pred_ages = pred_data_ages
@@ -5552,10 +6603,11 @@ def run_model(params):
                 )
 
             # Print misfit to the screen
-            if params["echo_ages"]:
-                print("")
-                print("--- Predicted and observed age misfit ---")
-                print("")
+            if params["verbose"] >= 0 and params["echo_ages"]:
+                if params["verbose"] >= 1:
+                    print("")
+                    print("--- Predicted and observed age misfit ---")
+                    print("")
                 print(
                     f"- Total misfit: {misfit:.4f} (misfit type {params['misfit_type']}, {len(pred_ages)} age(s))"
                 )
@@ -5568,10 +6620,9 @@ def run_model(params):
                     )
 
     # Write output files
-    if (
+    if params["verbose"] >= 1 and (
         (params["plot_results"] and params["save_plots"])
         or params["write_temps"]
-        or params["read_temps"]
         or (params["past_age_increment"] > 0.0 and params["write_past_ages"])
         or params["write_age_output"]
     ):
@@ -5579,15 +6630,26 @@ def run_model(params):
         print("--- Writing output file(s) ---")
         print("")
 
-    # Write past ages to file if requested
-    if (params["past_age_increment"] > 0.0) and (params["write_past_ages"]):
+    # Write past ages to file if requested (and ages have been calculated)
+    write_past_ages = (params["past_age_increment"] > 0.0) and params["write_past_ages"]
+    if write_past_ages and not params["calc_ages"]:
+        warnings.warn(
+            "Past age output requested, but ages have not been calculated "
+            "(calc_ages is False). The past ages file (past_ages.csv) will not be "
+            "written.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        write_past_ages = False
+    if write_past_ages:
         past_ages_out = np.zeros([len(surface_times_ma), 5])
         past_ages_out[:, 0] = surface_times_ma
         past_ages_out[:, 1] = corr_ahe_ages + surface_times_ma
         past_ages_out[:, 2] = aft_ages + surface_times_ma
         past_ages_out[:, 3] = corr_zhe_ages + surface_times_ma
         past_ages_out[:, 4] = zft_ages + surface_times_ma
-        savefile = wd / "csv" / "past_ages.csv"
+        past_age_filename = get_file_prefix(params) + "past_ages.csv"
+        savefile = wd / "csv" / past_age_filename
         np.savetxt(
             savefile,
             past_ages_out,
@@ -5595,8 +6657,9 @@ def run_model(params):
             fmt="%.8f",
             header="Time (Ma),Predicted Apatite (U-Th)/He age (Ma),Predicted Apatite fission-track age (Ma),Predicted "
             "Zircon (U-Th)/He age (Ma),Predicted Zircon fission-track age (Ma)",
+            comments="",
         )
-        print(f"- Past ages written to {savefile}")
+        vprint(params, 1, f"- Past ages written to {savefile}")
 
     # Make final set of plots
     if params["plot_results"]:
@@ -5605,6 +6668,8 @@ def run_model(params):
 
         # Calculate model time in Ma for final plots
         time_ma = tt_hist_to_ma(time_hists[-1])
+        # Times at the end of each time step, for per-step values (e.g., vx_hist)
+        step_time_ma = time_ma[1:]
 
         # Plot the final temperature field
         xmin = params["temp_surf"]
@@ -5624,7 +6689,7 @@ def run_model(params):
 
             # Update thermal history plot
             thist_line.set_data(
-                (t_total - time_hists[-1][:idx]) / myr2sec(1.0), temp_hists[-1][:idx]
+                (t_total - time_hists[-1]) / myr2sec(1.0), temp_hists[-1]
             )
 
             # Rescale axes
@@ -5835,9 +6900,15 @@ def run_model(params):
                 savefile = wd / "png" / plot_filename
                 plt.savefig(savefile, dpi=300)
                 if params["plot_density"]:
-                    print(f"- Temperature/density history plot written to {savefile}")
+                    vprint(
+                        params,
+                        1,
+                        f"- Temperature/density history plot written to {savefile}",
+                    )
                 else:
-                    print(f"- Temperature history plot written to {savefile}")
+                    vprint(
+                        params, 1, f"- Temperature history plot written to {savefile}"
+                    )
             if params["display_plots"]:
                 plt.show()
             else:
@@ -5863,9 +6934,9 @@ def run_model(params):
             # ax1.grid()
 
             if params["plot_ma"]:
-                plot_time = params["t_total"] - time_hists[-1] / myr2sec(1)
+                plot_time = params["t_total"] - time_hists[-1][1:] / myr2sec(1)
             else:
-                plot_time = time_hists[-1] / myr2sec(1)
+                plot_time = time_hists[-1][1:] / myr2sec(1)
             ax2.plot(plot_time, vx_hist / mmyr2ms(1))
             ax2.fill_between(
                 plot_time,
@@ -5888,7 +6959,9 @@ def run_model(params):
             if params["save_plots"]:
                 savefile = wd / "png" / "elev_hist.png"
                 plt.savefig(savefile, dpi=300)
-                print(f"- Surface elevation history plot written to {savefile}")
+                vprint(
+                    params, 1, f"- Surface elevation history plot written to {savefile}"
+                )
             if params["display_plots"]:
                 plt.show()
             else:
@@ -5941,7 +7014,7 @@ def run_model(params):
                 )
             if params["plot_fault_depth_history"]:
                 ax1b.plot(
-                    time_ma,
+                    step_time_ma,
                     fault_depth_history / kilo2base(1),
                     "-.",
                     color="darkgray",
@@ -6293,9 +7366,9 @@ def run_model(params):
                 ax1.legend()
 
             if not params["plot_peclet_number"]:
-                ax2.plot(time_ma, vx_hist / mmyr2ms(1))
+                ax2.plot(step_time_ma, vx_hist / mmyr2ms(1))
                 ax2.fill_between(
-                    time_ma,
+                    step_time_ma,
                     vx_hist / mmyr2ms(1),
                     0.0,
                     alpha=0.33,
@@ -6304,13 +7377,13 @@ def run_model(params):
                 )
             else:
                 ax2.plot(
-                    time_ma,
+                    step_time_ma,
                     vx_hist / mmyr2ms(1),
                     color="dimgray",
                     label=f"Erosion rate (Total exhumation: {exhumation_magnitude:.2f} km)",
                 )
                 ax2b.plot(
-                    time_ma, peclet, "--", color="darkgray", label="Péclet number"
+                    step_time_ma, peclet, "--", color="darkgray", label="Péclet number"
                 )
             ax2.set_xlabel("Time (Ma)")
             if not params["plot_peclet_number"]:
@@ -6335,16 +7408,18 @@ def run_model(params):
             if params["save_plots"]:
                 savefile = wd / "png" / "thermal_history.png"
                 plt.savefig(savefile, dpi=300)
-                print(f"- Thermal history and ages plot written to {savefile}")
+                vprint(
+                    params, 1, f"- Thermal history and ages plot written to {savefile}"
+                )
             if params["display_plots"]:
                 plt.show()
             else:
                 plt.close()
 
             if params["plot_ft_length_dist"]:
-                ft_lengths = np.genfromtxt(ftl_new, delimiter=",", skip_header=1)
-                length = ft_lengths[:, 0]
-                prob = ft_lengths[:, 1]
+                # Plot the present-day track-length distribution
+                length = aft_ftl_dist[:, 0]
+                prob = aft_ftl_dist[:, 1]
                 fig, ax = plt.subplots(1, 1)
                 ax.plot(length, prob)
                 ax.plot(
@@ -6363,8 +7438,10 @@ def run_model(params):
                 if params["save_plots"]:
                     savefile = wd / "png" / "apatite_ft_length_dist.png"
                     plt.savefig(savefile, dpi=300)
-                    print(
-                        f"- Apatite fission-track length distribution plot written to {savefile}"
+                    vprint(
+                        params,
+                        1,
+                        f"- Apatite fission-track length distribution plot written to {savefile}",
                     )
                 if params["display_plots"]:
                     plt.show()
@@ -6477,7 +7554,7 @@ def run_model(params):
                 if params["save_plots"]:
                     savefile = wd / "png" / "past_ages.png"
                     plt.savefig(savefile, dpi=300)
-                    print(f"- Past ages plot written to {savefile}")
+                    vprint(params, 1, f"- Past ages plot written to {savefile}")
                 if params["display_plots"]:
                     plt.show()
                 else:
@@ -6487,7 +7564,10 @@ def run_model(params):
         """
         fig, ax = plt.subplots(1, 1, figsize=(12, 8))
 
-        ax.plot(time_hists[-1] / myr2sec(1), lab_depths[1:], "o-")
+        ax.plot(time_list, np.array(lab_depths) / kilo2base(1), "-")
+        ax.set_xlabel("Time since model start (Myr)")
+        ax.set_ylabel("LAB depth (km)")
+        ax.invert_yaxis()
 
         plt.tight_layout()
         plt.show()
@@ -6576,31 +7656,14 @@ def run_model(params):
             else:
                 plt.close()
 
-    # Read temperature data from file
-    if params["read_temps"]:
-        load_file = wd / "py" / "output_temps.csv"
-        data = np.genfromtxt(load_file, delimiter=",", skip_header=1)
-        temps = data[:, 1]
-        temp_diff = temps[1:] - temp_new[1:]
-        pct_diff = temp_diff / temps[1:] * 100.0
-        plt.figure(figsize=(12, 6))
-        plt.plot(pct_diff, -x[1:] / 1000, "k-")
-        plt.xlabel("Percent temperature difference")
-        plt.ylabel("Depth (km)")
-        plt.grid()
-        plt.title("Percent difference from explicit FD solution")
-        if params["display_plots"]:
-            plt.show()
-        else:
-            plt.close()
-
     # Write temperature data to file
     if params["write_temps"]:
         temp_x_out = np.zeros([len(x), 3])
         temp_x_out[:, 0] = x
         temp_x_out[:, 1] = temp_new
         temp_x_out[:, 2] = temp_init
-        savefile = wd / "csv" / "output_temps.csv"
+        temperature_filename = get_file_prefix(params) + "output_temps.csv"
+        savefile = wd / "csv" / temperature_filename
         np.savetxt(
             savefile,
             temp_x_out,
@@ -6608,7 +7671,7 @@ def run_model(params):
             header="Depth (m),Temperature (deg. C),Initial temperature (deg. C)",
             comments="",
         )
-        print(f"- Temperature output writen to {savefile}")
+        vprint(params, 1, f"- Temperature output written to {savefile}")
 
     # Write header in log file if needed
     if params["log_output"]:
@@ -6618,6 +7681,14 @@ def run_model(params):
     if params["batch_mode"] or params["log_output"]:
         # Write output to a file
         outfile = wd / "csv" / params["log_file"]
+
+        # Use -9999.0 for all age and Tc values if ages are not calculated
+        if not params["calc_ages"]:
+            n_obs_ahe = n_obs_aft = n_obs_zhe = n_obs_zft = 0
+            num_passed_ages = num_file_ages = 0
+            no_ages = np.array([-9999.0])
+            corr_ahe_ages = ahe_temps = aft_ages = aft_temps = no_ages
+            corr_zhe_ages = zhe_temps = zft_ages = zft_temps = no_ages
 
         # Define measured ages for batch output
         if n_obs_ahe == 0:
@@ -6645,8 +7716,8 @@ def run_model(params):
             obs_zhe_stdev = -9999.0
         else:
             if ages_from_data_file:
-                obs_zhe = obs_ages[obs_ahe_indices[0]]
-                obs_zhe_stdev = obs_stdev[obs_ahe_indices[0]]
+                obs_zhe = obs_ages[obs_zhe_indices[0]]
+                obs_zhe_stdev = obs_stdev[obs_zhe_indices[0]]
             else:
                 obs_zhe = params["obs_zhe"][0]
                 obs_zhe_stdev = params["obs_zhe_stdev"][0]
@@ -6662,20 +7733,25 @@ def run_model(params):
                 obs_zft_stdev = params["obs_zft_stdev"][0]
 
         # Define misfit details for output
+        # A separate variable is used for the misfit in the log file so that the
+        # placeholder value (-9999.0) is not reported as a misfit
         if (num_passed_ages == 0) and (num_file_ages == 0):
-            misfit = -9999.0
+            log_misfit = -9999.0
             misfit_type = -9999.0
             misfit_ages = 0
         else:
+            log_misfit = misfit
             misfit_type = params["misfit_type"]
             misfit_ages = len(obs_ages)
 
         # Print warnings if there are multiple observed ages to write to the log file
         age_types = ["AHe", "AFT", "ZHe", "ZFT"]
         obs_age_nums = [n_obs_ahe, n_obs_aft, n_obs_zhe, n_obs_zft]
-        if (not params["batch_mode"]) or (not params["inverse_mode"]):
+        # Do not print warnings for inversions, where the warnings would be repeated
+        # for each model
+        if not params["inverse_mode"]:
             if (n_obs_ahe > 1) or (n_obs_aft > 1) or (n_obs_zhe > 1) or (n_obs_zft > 1):
-                print("")
+                vprint(params, 1, "")
                 for i in range(len(age_types)):
                     if obs_age_nums[i] > 1:
                         warnings.warn(
@@ -6686,13 +7762,13 @@ def run_model(params):
         # Open log file for writing
         with open(outfile, "a+") as f:
             f.write(
-                f"{t_total / myr2sec(1):.4f},{dt / yr2sec(1):.4f},{max_depth / kilo2base(1):.4f},{params['nx']},{params['bc_type']},"
+                f"{params['model_id']},{t_total / myr2sec(1):.4f},{dt / yr2sec(1):.4f},{max_depth / kilo2base(1):.4f},{params['nx']},{params['bc_type']},"
                 f"{params['temp_surf']:.4f},{params['temp_base']:.4f},{params['flux_base']:.4f},{params['temp_adiabat_ref']:.4f},{params['mantle_adiabat']},"
                 f"{params['rho_crust']:.4f},{params['removal_fraction']:.4f},{params['removal_start_time']:.4f},"
                 f"{params['removal_end_time']:.4f},{params['ero_type']},{params['ero_option1']:.4f},"
                 f"{params['ero_option2']:.4f},{params['ero_option3']:.4f},{params['ero_option4']:.4f},"
                 f"{params['ero_option5']:.4f},{params['ero_option6']:.4f},{params['ero_option7']:.4f},{params['ero_option8']:.4f},{params['ero_option9']:.4f},{params['ero_option10']:.4f},{params['mantle_velocity']:.4f},{params['init_moho_depth']:.4f},{init_moho_temp:.4f},"
-                f"{init_heat_flow:.4f},{elev_list[1] / kilo2base(1):.4f},{init_nd_hp:.4f},{moho_depth / kilo2base(1):.4f},"
+                f"{init_heat_flow:.4f},{elev_list[0] / kilo2base(1):.4f},{init_nd_hp:.4f},{moho_depth / kilo2base(1):.4f},"
                 f"{final_moho_temp:.4f},{final_heat_flow:.4f},{elev_list[-1] / kilo2base(1):.4f},{final_nd_hp:.4f},"
                 f"{exhumation_magnitude:.4f},{peclet.mean():.4f},{peclet.min():.4f},{peclet.max():.4f},{params['ap_rad']:.4f},{params['ap_uranium']:.4f},"
                 f"{params['ap_thorium']:.4f},{params['zr_rad']:.4f},{params['zr_uranium']:.4f},"
@@ -6704,12 +7780,29 @@ def run_model(params):
                 f"{zhe_temps[-1]:.4f},{obs_zhe:.4f},"
                 f"{obs_zhe_stdev:.4f},{zft_ages[-1]:.4f},"
                 f"{zft_temps[-1]:.4f},{obs_zft:.4f},"
-                f"{obs_zft_stdev:.4f},{misfit:.6f},{misfit_type},{misfit_ages}\n"
+                f"{obs_zft_stdev:.4f},{log_misfit:.6f},{misfit_type},{misfit_ages}\n"
             )
 
+    # Summary age output compares measured and predicted ages, so it can only be
+    # written when ages are calculated and measured ages are provided
+    write_age_summary = params["write_age_output"]
+    if write_age_summary and not have_obs_ages:
+        if not params["calc_ages"]:
+            reason = "ages have not been calculated (calc_ages is False)"
+        else:
+            reason = "measured ages were not provided"
+        warnings.warn(
+            f"Summary age output requested, but {reason}. "
+            "The summary age file (age_summary.csv) will not be written.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        write_age_summary = False
+
     # Write summary age output to file
-    if params["write_age_output"]:
-        savefile = wd / "csv" / "age_summary.csv"
+    if write_age_summary:
+        age_summary_filename = get_file_prefix(params) + "age_summary.csv"
+        savefile = wd / "csv" / age_summary_filename
         # Use sample IDs from data file, or None otherwise
         if ages_from_data_file:
             # Fill in age types
@@ -6763,13 +7856,13 @@ def run_model(params):
             # Create array of predicted age radius values
             pred_radius = np.empty(len(obs_ages))
             if len(params["obs_ahe"]) > 0:
-                pred_radius[np.strings.lower(obs_age_types) == "ahe"] = params["ap_rad"]
+                pred_radius[obs_age_types == "AHe"] = params["ap_rad"]
             if len(params["obs_aft"]) > 0:
-                pred_radius[np.strings.lower(obs_age_types) == "aft"] = None
+                pred_radius[obs_age_types == "AFT"] = None
             if len(params["obs_zhe"]) > 0:
-                pred_radius[np.strings.lower(obs_age_types) == "zhe"] = params["zr_rad"]
+                pred_radius[obs_age_types == "ZHe"] = params["zr_rad"]
             if len(params["obs_zft"]) > 0:
-                pred_radius[np.strings.lower(obs_age_types) == "zft"] = None
+                pred_radius[obs_age_types == "ZFT"] = None
             pred_radius = pred_radius.astype("str")
             pred_radius[pred_radius == "nan"] = ""
         # Create output list, rounding predicted ages to 2 decimals
@@ -6796,9 +7889,9 @@ def run_model(params):
             comments="",
             fmt="%s",
         )
-        print(f"- Summary age output written to {savefile}")
+        vprint(params, 1, f"- Summary age output written to {savefile}")
 
-    if not params["batch_mode"]:
+    if params["verbose"] >= 1:
         print("")
         if not params["plot_results"]:
             exec_end = time.time()

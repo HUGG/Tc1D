@@ -37,8 +37,6 @@
 # ==============================================================================
 general:
   run_type: "mcmc"          # forward / batch / na / mcmc
-  batch_mode: false
-  inverse_mode: true
   debug: false
 
   # Screen output toggles
@@ -242,14 +240,7 @@ output:
   save_plots: true
 
 # ==============================================================================
-# 11) Advanced
-# ==============================================================================
-advanced:
-  read_temps: false
-  compare_temps: false
-
-# ==============================================================================
-# 12) Inversion hyperparameters
+# 11) Inversion hyperparameters
 # ==============================================================================
 inversion:
   neighbourhood_algorithm:

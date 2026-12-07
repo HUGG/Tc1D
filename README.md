@@ -31,7 +31,7 @@ pip install tc1d
 Thermochronometer ages are calculated using [T<sub>c</sub>ages](https://github.com/HUGG/tcages), which is installed automatically with T<sub>c</sub>1D.
 
 > [!NOTE]
-> If you are interested in running inversions in parallel using MPI, see the [online documentation](https://tc1d.readthedocs.io/en/latest/getting-started.html#installation-for-parallel-mcmc-inversions) for details.
+> If you are interested in running inversions in parallel using MPI and/or on a computer cluster, check the [online documentation](https://tc1d.readthedocs.io/en/latest/getting-started.html#installation-for-parallel-mcmc-inversions) for details.
 
 > [!WARNING]
 > If you choose to install T<sub>c</sub>1D versions older than 0.5.0, you will also need to install the thermochronometer age prediction programs available in the [v0.2 release of T<sub>c</sub>core](https://github.com/HUGG/tcages/releases/tag/v0.2) in order for T<sub>c</sub>1D to work properly. Installing the latest version of T<sub>c</sub>1D is strongly recommended.
@@ -61,7 +61,7 @@ To get a local copy of all of the notebooks and their data files, run
 tc1d-notebooks
 ```
 
-This downloads the notebooks matching your installed version of T<sub>c</sub>1D into a new `tc1d-notebooks` directory. Use `tc1d-notebooks --help` to see how to choose a different location or version.
+This downloads the notebooks matching your installed version of T<sub>c</sub>1D into a new `tc1d-notebooks` directory. Use `tc1d-notebooks --help` to see how to choose a different location or release.
 The notebooks are also available as a ZIP file attached to each [T<sub>c</sub>1D release](https://github.com/HUGG/Tc1D/releases), and the notebooks for the latest release can be downloaded directly from [this link](https://github.com/HUGG/Tc1D/releases/latest/download/tc1d-notebooks.zip).
 
 To run the notebooks locally you will also need JupyterLab, which can be installed along with T<sub>c</sub>1D using
@@ -102,6 +102,9 @@ The following articles may also be useful to cite when sharing results from T<su
 ## Acknowledgements
 
 We acknowledge Saska Dönges from the [University of Helsinki Research Software Engineering (UH-RSE)](https://wiki.helsinki.fi/xwiki/bin/view/Research%20Software%20Engineering%20group/) for scientific computing support.
+
+Much of T<sub>c</sub>1D was written by humans, however some modifications have been included based on suggestions from [Claude](https://claude.com/) using the Opus 5.5 model.
+In all cases, these modifications were carefully reviewed and often modified prior to being merged into T<sub>c</sub>1D.
 
 ## License
 
