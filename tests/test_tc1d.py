@@ -64,8 +64,15 @@ from tc1d.tc1d_cli import (
 )
 
 """
-List of functions with tests (*) and tests still to create (-). Tests for the
-age calculations are in test_ages.py.
+Functions in tc1d.py with their own tests (*) and without (-). Functions without
+their own tests may still be covered by tests of other functions or by tests that
+run models (noted in parentheses). Tests for the age calculations are in
+test_ages.py.
+
+# Screen output
+- vprint
+- echo_model_info
+- echo_model_inputs (through TestScreenOutput)
 
 # Conversions
 * yr2sec
@@ -82,82 +89,100 @@ age calculations are in test_ages.py.
 # Thermal
 - calculate_heat_flow
 * calculate_explicit_stability
+- calculate_peclet_number
+- calculate_nd_heat_prod
 - adiabat
-* temp_ss_implicit
+- _define_interior_matrix_coefficients
 * define_bc_rows
-- temp_transient_explicit
+- _build_banded_array_with_bcs
+* temp_ss_implicit
+* temp_transient_explicit
 * temp_transient_implicit
 * temp_transient_crank_nicolson
 - create_intrusion
 - apply_intrusion
 * get_particle_temp_and_pressure
 * check_starting_depths
+* calculate_num_steps
+
+# Materials
+* update_materials
+* find_lab_depth
+* format_lab_depth
+- calculate_crust_solidus
+- calculate_mantle_solidus
 
 # Density
 - calculate_pressure
 - update_density
-- calculate_isostatic_elevation
-
-# Materials
-- update_materials?
-- calculate_crust_solidus
-- calculate_mantle_solidus
+- calculate_isostatic_elevation (through TestElevationHistory)
 
 # Chronometers
 * calculate_eu
 * he_ages (test_ages.py)
 * ft_ages (test_ages.py)
 - calculate_closure_temp
-* calculate_ages_and_tcs (also test_ages.py)
+* calculate_ages_and_tcs
 * set_aft_model
-* calculate_misfit (misfit type 2 only)
+* calculate_misfit
+* check_measured_ages
 
 # Erosion
-- init_ero_types?
+- init_ero_types
+- parse_ero_stage_row (through read_ero_stages_from_yaml tests)
+* read_ero_stages_from_yaml
+- _stage_idx_from_na_param_name (through inversion tests for ero_type 0)
+- _get_stage_param_value (through check_run_type tests)
+- _collect_ero_stage_duration_bounds (through check_run_type tests)
+- _collect_ero_stage_param_bounds (through check_run_type tests)
+- _apply_na_stage_durations
+- _apply_na_stage_params (through inversion tests for ero_type 0)
+- _rebuild_ero_stages_from_sample (through inversion tests for ero_type 0)
 * erosion_constant
 * erosion_linear
 * erosion_exponential
-* read_ero_stages_from_yaml (ero_type=0: erosion_rate + thickness + errors)
-* calculate_exhumation_magnitude (ero_type=0: constant + truncation)
-* calculate_exhumation_magnitude (ero_type=0: linear)
-* calculate_exhumation_magnitude (ero_type=0: exponential)
-* calculate_erosion_rate (ero_type=0: tail-to-zero)
-* calculate_erosion_rate (ero_type=0: stage switching boundaries)
+* calculate_erosion_rate
+* calculate_exhumation_magnitude
+* check_erosion_start_time
 
 # Plotting
-- plot_predictions_no_data?
-- plot_predictions_with_data?
-- plot_measurements?
+- plot_predictions_no_data
+- plot_predictions_with_data
+- plot_measurements
 
-# InputOutput
+# Input/output
 - get_write_increment
-* get_file_suffix
 * get_history_indices
 * get_pad_times
 * get_tt_path
 - save_tt_history
 * save_ttdp_history
+- get_file_prefix (through TestBatchOutputFiles)
+* get_file_suffix
+- write_thermal_histories (through TestTimeSteps, TestPastAges)
+* write_ft_length_file (test_ages.py)
 * read_age_data_file
-- create_output_directory?
-- log_output? (log file contents tested in TestLogFile)
+- create_output_directory
+- log_output (through TestLogFile)
 
-# Inversion
-- def objective
-- log_prior
-- log_likelihood
-- log_probability
+# Inversions
+* exceeds_ero_type2_limits
+* log_prior
+* log_likelihood
+- log_probability (through MCMC runs in TestLogFile and TestSingleParameterInversion)
 
 # Structure
-- check_execs?
-- init_params?
+* init_params
+- _input_names (through check_run_type tests)
 * check_run_type
 * set_run_flags
 * disable_output_for_inversions
-- prep_model? (partly tested through other tests)
-- batch_run?
-- batch_run_na?
-- batch_run_mcmc?
-- run_model?
+- copy_params_for_silent_run (through batch and inversion runs)
+* prep_model
+- batch_run (through batch runs in TestLogFile, TestBatchOutputFiles, TestPrepModel)
+- batch_run_na (through NA runs in TestInversionLimits, TestLogFile, TestCrashFixes)
+- batch_run_mcmc (through MCMC runs in TestLogFile and TestSingleParameterInversion)
+* run_model
 """
 
 
@@ -516,21 +541,23 @@ class TestErosionType0:
         stages = read_ero_stages_from_yaml(raw)
 
         t_total_sec = myr2sec(5.0)
-        mag_km, fw = calculate_exhumation_magnitude(
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            t_total_sec,
-            stages,
-        )
+        # The stage (10 Myr) is longer than the model (5 Myr)
+        with pytest.warns(RuntimeWarning, match="exceeds t_total"):
+            mag_km, fw = calculate_exhumation_magnitude(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                t_total_sec,
+                stages,
+            )
         assert abs(mag_km - 1.0) < 1e-10
         assert fw is False
 
@@ -1760,7 +1787,8 @@ class TestLogFile:
     def _read_log(log_file):
         import csv
 
-        rows = list(csv.reader(log_file.open()))
+        with log_file.open() as f:
+            rows = list(csv.reader(f))
         header, data = rows[0], rows[1:]
         assert len(data) > 0
         for row in data:
