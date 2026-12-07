@@ -3746,3 +3746,77 @@ class TestPrepModel:
         prep_model(params)
         _, data = TestLogFile._read_log(tmp_path / "csv" / "tc1d_batch_log.csv")
         assert [row[0] for row in data] == ["M0001", "M0002", "M0003", "M0004"]
+
+
+class TestInversionModelErrors:
+    """Models that fail are rejected in inversions, but other errors (e.g.,
+    problems in the code) stop the inversion."""
+
+    @staticmethod
+    def _log_likelihood(monkeypatch, error=None, names=None, x=None, **kwargs):
+        """Returns the MCMC log likelihood for x, where the forward model raises
+        error (if given) or returns a misfit of 2.0."""
+        import tc1d.tc1d as tc1d_module
+
+        def fake_run_model(params):
+            if error is not None:
+                raise error("test model failure")
+            return 2.0
+
+        monkeypatch.setattr(tc1d_module, "run_model", fake_run_model)
+        monkeypatch.setattr(tc1d_module, "global_param_names", names or ["ero_option1"])
+        params = init_params(verbose=0, **kwargs)
+        params["ero_stages_template"] = kwargs.get("ero_stages")
+        monkeypatch.setattr(tc1d_module, "global_params", params)
+        return tc1d_module.log_likelihood(np.array(x or [1.0]))
+
+    def test_mcmc_model(self, monkeypatch):
+        assert self._log_likelihood(monkeypatch) == pytest.approx(-1.0)
+
+    @pytest.mark.parametrize(
+        "error", [ValueError, UnstableSolutionError, tcages.TcagesError]
+    )
+    def test_mcmc_failed_model_rejected(self, monkeypatch, error):
+        assert self._log_likelihood(monkeypatch, error) == -np.inf
+
+    @pytest.mark.parametrize("error", [RuntimeError, KeyError, TypeError])
+    def test_mcmc_other_errors_not_caught(self, monkeypatch, error):
+        with pytest.raises(error, match="test model failure"):
+            self._log_likelihood(monkeypatch, error)
+
+    # Linear erosion stage defined by thickness, where p2 must be within [-1, 1]
+    STAGES = [
+        {
+            "type": "linear",
+            "unit": "thickness",
+            "duration_myr": 1.0,
+            "p1": 2.0,
+            "p2": [-3.0, 3.0],
+        }
+    ]
+
+    @pytest.mark.parametrize("p2, rejected", [(0.5, False), (2.5, True)])
+    def test_mcmc_invalid_erosion_stage(self, monkeypatch, p2, rejected):
+        log_likelihood = self._log_likelihood(
+            monkeypatch,
+            names=["ero_stage01_p2"],
+            x=[p2],
+            time=1.0,
+            ero_type=0,
+            ero_stages=self.STAGES,
+        )
+        assert log_likelihood == (-np.inf if rejected else pytest.approx(-1.0))
+
+    def test_na_invalid_erosion_stage(self, monkeypatch, tmp_path):
+        """Samples with invalid erosion stage values are rejected without running
+        the forward model, and the inversion continues."""
+        samples = [[0.5], [2.5], [-0.5]]
+        erosion_model = {"ero_type": 0, "ero_stages": self.STAGES}
+        used = TestInversionLimits._na_values(
+            monkeypatch, tmp_path, erosion_model, samples, ["ero_stage01_p2"]
+        )
+        np.testing.assert_allclose(used, [[0.5], [-0.5]])
+        results = np.loadtxt(
+            tmp_path / "csv" / "na_searcher_results.csv", delimiter=",", skiprows=1
+        )
+        np.testing.assert_allclose(results[:, -1], [1.0, 1.0e10, 1.0])

@@ -11,6 +11,7 @@ from pathlib import Path
 from scipy.interpolate import RectBivariateSpline
 from scipy.linalg import solve_banded
 import time
+import traceback
 import math
 from tqdm import tqdm
 from typing import Tuple
@@ -3927,7 +3928,16 @@ def batch_run_na(params, batch_params):
                 )
 
             # Parsed stages used by the forward model
-            params["ero_stages"] = read_ero_stages_from_yaml(new_template)
+            # Reject models with invalid stage values (e.g., a sampled value
+            # outside the allowed range for the stage type)
+            try:
+                params["ero_stages"] = read_ero_stages_from_yaml(new_template)
+            except MODEL_ERRORS as e:
+                sample_text = ", ".join(
+                    f"{k}={float(v):.4g}" for k, v in filtered_params.items()
+                )
+                vprint(params, 1, f"[ERROR] Model failed for {sample_text}: {e}")
+                return 1e10
             params["ero_total_stage_sec"] = sum(
                 st["dt_sec"] for st in params["ero_stages"]
             )
@@ -3960,7 +3970,7 @@ def batch_run_na(params, batch_params):
         try:
             misfit = run_model(copy_params_for_silent_run(params))
         except MODEL_ERRORS as e:
-            vprint(params, 1, f"[ERROR] run_model failed for {values_text}: {e}")
+            vprint(params, 1, f"[ERROR] Model failed for {values_text}: {e}")
             return 1e10
 
         if misfit is None:
@@ -4438,33 +4448,36 @@ def log_likelihood(x):
     cleaned_dict = {k: float(v) for k, v in new_dict.items()}
     values_text = ", ".join(f"{k}={v:.4g}" for k, v in cleaned_dict.items())
 
-    # BG: Rebuild YAML ero_type=0 stages if stage params are sampled in this MCMC step
-    ok = _rebuild_ero_stages_from_sample(params_local, cleaned_dict)
-    if not ok:
-        vprint(params_local, 2, f"{values_text} -> rejected (invalid erosion stages)")
-        return -np.inf
-
+    # Reject models that fail (e.g., invalid erosion stages or an unstable thermal
+    # solution), as done for batch runs and NA inversions. Other errors are not
+    # caught, so that problems in the code stop the inversion.
     try:
+        # BG: Rebuild YAML ero_type=0 stages if stage params are sampled in this MCMC step
+        ok = _rebuild_ero_stages_from_sample(params_local, cleaned_dict)
+        if not ok:
+            vprint(
+                params_local, 2, f"{values_text} -> rejected (invalid erosion stages)"
+            )
+            return -np.inf
+
         # Run the forward model silently using a copy of the parameters
         misfit = run_model(copy_params_for_silent_run(params_local))
 
-        if not np.isfinite(misfit):
-            vprint(params_local, 2, f"{values_text} -> rejected (misfit not finite)")
-            return -np.inf
-
-        vprint(params_local, 2, f"{values_text} -> misfit {misfit:.4f}")
-
-        # BG: Standard Gaussian log-likelihood assuming independent normal
-        # BG: errors and using chi-square misfit.
-        return -0.5 * misfit
-
-    except Exception as e:
-        vprint(params_local, 1, f"[ERROR] run_model failed for {values_text}: {e}")
+    except MODEL_ERRORS as e:
+        vprint(params_local, 1, f"[ERROR] Model failed for {values_text}: {e}")
         if params_local["verbose"] >= 2:
-            import traceback
-
             traceback.print_exc()
         return -np.inf
+
+    if not np.isfinite(misfit):
+        vprint(params_local, 2, f"{values_text} -> rejected (misfit not finite)")
+        return -np.inf
+
+    vprint(params_local, 2, f"{values_text} -> misfit {misfit:.4f}")
+
+    # BG: Standard Gaussian log-likelihood assuming independent normal
+    # BG: errors and using chi-square misfit.
+    return -0.5 * misfit
 
 
 def log_probability(x):
