@@ -48,6 +48,8 @@ Acknowledgements
 
 We acknowledge Saska Dönges from the `University of Helsinki Research Software Engineering (UH-RSE) <https://wiki.helsinki.fi/xwiki/bin/view/Research%20Software%20Engineering%20group/>`_ for scientific computing support.
 
+Much of T\ :sub:`c`\ 1D was written by humans, however some modifications have been included based on suggestions from `Claude <https://claude.com/>`_ using the Opus 5.5 model. In all cases, these modifications were carefully reviewed and often modified prior to being merged into T\ :sub:`c`\ 1D.
+
 License
 -------
 
