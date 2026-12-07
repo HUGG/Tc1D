@@ -1,9 +1,19 @@
 T\ :sub:`c`\ 1D documentation
 =============================
 
-.. figure:: gif/tc1d-demo.gif
+.. figure:: gif/tc1d-demo-light.gif
    :width: 720
    :alt: TC1D running in a terminal window
+   :class: only-light
+   :figclass: only-light
+
+   An example Tc1D model run from the command-line interface.
+
+.. figure:: gif/tc1d-demo-dark.gif
+   :width: 720
+   :alt: TC1D running in a terminal window
+   :class: only-dark
+   :figclass: only-dark
 
    An example Tc1D model run from the command-line interface.
 
