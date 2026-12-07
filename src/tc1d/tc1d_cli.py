@@ -294,16 +294,24 @@ def _cli_warning(message: str, details: list | None = None) -> None:
         print(line, file=sys.stderr)
 
 
-def _as_list(x):
-    """Keep argparse nargs='+' behaviour: store scalars as one-element lists."""
-    return x if isinstance(x, list) else [x]
-
-
 def _as_float_list(x):
-    """Return a list[float] from a YAML scalar or list."""
+    """Return a list[float] from a YAML scalar or list.
+
+    As for argparse nargs='+' arguments, scalars are stored as one-element lists.
+    """
     if isinstance(x, list):
         return [float(v) for v in x]
     return [float(x)]
+
+
+def _as_int_list(x):
+    """Return a list[int] from a YAML scalar or list.
+
+    As for argparse nargs='+' arguments, scalars are stored as one-element lists.
+    """
+    if isinstance(x, list):
+        return [int(v) for v in x]
+    return [int(x)]
 
 
 def _as_bool(x) -> bool:
@@ -382,13 +390,13 @@ def _apply_yaml_to_args(args, y: dict) -> None:
     gt = y.get("geometry_time", {})
     if isinstance(gt, dict):
         if "length" in gt:
-            args.length = _as_list(float(gt["length"]))
+            args.length = _as_float_list(gt["length"])
         if "nx" in gt:
-            args.nx = _as_list(int(gt["nx"]))
+            args.nx = _as_int_list(gt["nx"])
         if "time" in gt:
-            args.time = _as_list(float(gt["time"]))
+            args.time = _as_float_list(gt["time"])
         if "dt" in gt:
-            args.dt = _as_list(float(gt["dt"]))
+            args.dt = _as_float_list(gt["dt"])
 
         for k in (
             "init_moho_depth",
@@ -397,7 +405,7 @@ def _apply_yaml_to_args(args, y: dict) -> None:
             "removal_end_time",
         ):
             if k in gt:
-                setattr(args, k, _as_list(float(gt[k])))
+                setattr(args, k, _as_float_list(gt[k]))
 
         for k in ("crustal_uplift", "fixed_moho"):
             if k in gt:
@@ -423,25 +431,25 @@ def _apply_yaml_to_args(args, y: dict) -> None:
         )
         for k in list_float_keys:
             if k in m:
-                setattr(args, k, _as_list(float(m[k])))
+                setattr(args, k, _as_float_list(m[k]))
 
     # ---- thermal_model
     th = y.get("thermal_model", {})
     if isinstance(th, dict):
         if "solution_type" in th:
-            args.solution_type = _as_list(int(th["solution_type"]))
+            args.solution_type = _as_int_list(th["solution_type"])
         if "no_mantle_adiabat" in th:
             args.no_mantle_adiabat = _as_bool(th["no_mantle_adiabat"])
         if "bc_type" in th:
-            args.bc_type = _as_list(int(th["bc_type"]))
+            args.bc_type = _as_int_list(th["bc_type"])
         if "temp_surf" in th:
-            args.temp_surf = _as_list(float(th["temp_surf"]))
+            args.temp_surf = _as_float_list(th["temp_surf"])
         if "temp_base" in th:
-            args.temp_base = _as_list(float(th["temp_base"]))
+            args.temp_base = _as_float_list(th["temp_base"])
         if "flux_base" in th:
-            args.flux_base = _as_list(float(th["flux_base"]))
+            args.flux_base = _as_float_list(th["flux_base"])
         if "temp_adiabat_ref" in th:
-            args.temp_adiabat_ref = _as_list(float(th["temp_adiabat_ref"]))
+            args.temp_adiabat_ref = _as_float_list(th["temp_adiabat_ref"])
 
     # ---- intrusion_model
     intr = y.get("intrusion_model", {})
@@ -461,11 +469,11 @@ def _apply_yaml_to_args(args, y: dict) -> None:
     e = y.get("erosion_model", {})
     if isinstance(e, dict):
         if "vx_init" in e:
-            args.vx_init = _as_list(float(e["vx_init"]))
+            args.vx_init = _as_float_list(e["vx_init"])
         if "mantle_velocity" in e:
-            args.mantle_velocity = _as_list(float(e["mantle_velocity"]))
+            args.mantle_velocity = _as_float_list(e["mantle_velocity"])
         if "ero_type" in e:
-            args.ero_type = _as_list(int(e["ero_type"]))
+            args.ero_type = _as_int_list(e["ero_type"])
         # BG: keep YAML-defined stages in the raw YAML dict 'y',
         # but also attach them to args for convenience/debug (not an argparse option).
         if "ero_stages" in e:
@@ -497,7 +505,7 @@ def _apply_yaml_to_args(args, y: dict) -> None:
             "pad_time",
         ):
             if k in ap:
-                setattr(args, k, _as_list(float(ap[k])))
+                setattr(args, k, _as_float_list(ap[k]))
 
         if "past_age_increment" in ap:
             args.past_age_increment = float(ap["past_age_increment"])
@@ -555,7 +563,7 @@ def _apply_yaml_to_args(args, y: dict) -> None:
         if "mantle_solidus_xoh" in pl:
             args.mantle_solidus_xoh = float(pl["mantle_solidus_xoh"])
         if "t_plots" in pl:
-            args.t_plots = list(pl["t_plots"])
+            args.t_plots = _as_float_list(pl["t_plots"])
 
     # ---- output
     out = y.get("output", {})

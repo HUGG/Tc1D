@@ -994,6 +994,92 @@ class TestConfigurationConsistency:
             f"{sorted(missing_from_apply)}"
         )
 
+    def _get_cli_list_arguments(self):
+        """
+        Extract the argparse destination names and value types of the CLI
+        arguments that accept more than one value (nargs="+") without executing
+        the CLI.
+        """
+
+        source = inspect.getsource(tc1d_cli.main)
+        tree = ast.parse(textwrap.dedent(source))
+
+        list_args = {}
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument"
+            ):
+                continue
+            keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+            nargs = keywords.get("nargs")
+            if isinstance(nargs, ast.Constant) and nargs.value == "+":
+                if "dest" in keywords:
+                    dest = keywords["dest"].value
+                else:
+                    # Derive dest from the long option (e.g., --t-plots -> t_plots)
+                    dest = next(
+                        arg.value[2:].replace("-", "_")
+                        for arg in node.args
+                        if isinstance(arg, ast.Constant)
+                        and str(arg.value).startswith("--")
+                    )
+                value_type = {"int": int, "float": float}[keywords["type"].id]
+                list_args[dest] = value_type
+
+        return list_args
+
+    @pytest.mark.parametrize(
+        "yaml_value, expected", [([1, 2], [1, 2]), (1, [1])], ids=["list", "scalar"]
+    )
+    def test_yaml_lists_for_cli_list_arguments(self, yaml_value, expected):
+        """
+        Check that every CLI argument that accepts more than one value (e.g., for
+        batch runs and inversions) also accepts a list in YAML input files, and
+        that single values are stored as one-element lists, as on the command
+        line.
+        """
+
+        list_args = self._get_cli_list_arguments()
+
+        yaml_config = {}
+        for section, keys in YAML_ALLOWED_KEYS.items():
+            for key in keys & set(list_args):
+                yaml_config.setdefault(section, {})[key] = yaml_value
+
+        # Every CLI list argument should be in the YAML schema
+        yaml_list_keys = {key for keys in yaml_config.values() for key in keys}
+        assert yaml_list_keys == set(list_args)
+
+        args = argparse.Namespace()
+        _apply_yaml_to_args(args, yaml_config)
+
+        for key, value_type in list_args.items():
+            value = getattr(args, key)
+            assert value == expected, key
+            assert all(type(v) is value_type for v in value), key
+
+    def test_yaml_lists_in_batch_run(self, monkeypatch, tmp_path):
+        """A batch run defined in a YAML input file with lists of values in the
+        geometry_time and thermal_model sections runs a model for each
+        combination of values."""
+        config = cli_config(
+            "batch",
+            {"ero_type": 1, "ero_option1": 2.0},
+            general={"verbose": 0},
+            geometry_time={"time": 1.0, "dt": 20000.0, "nx": [21, 31]},
+            thermal_model={"temp_surf": [0.0, 10.0]},
+            age_prediction={"no_calc_ages": True},
+            plotting={"no_plot_results": True, "no_display_plots": True},
+        )
+        run_cli(monkeypatch, tmp_path, config, run_drivers=True)
+        header, data = TestLogFile._read_log(tmp_path / "csv" / "tc1d_batch_log.csv")
+        nx = header.index("Node points")
+        temp_surf = header.index("Surface temperature (C)")
+        models = {(int(row[nx]), float(row[temp_surf])) for row in data}
+        assert models == {(21, 0.0), (21, 10.0), (31, 0.0), (31, 10.0)}
+
 
 class TestRunModeFlags:
     """Check the run flags set by prep_model() for each run type."""

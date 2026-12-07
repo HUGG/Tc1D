@@ -13,9 +13,10 @@
 # - Parameters omitted from YAML fall back to tc1d-cli defaults.
 # - For forward runs, use scalar values.
 # - For batch/inverse-capable parameters, the CLI convention is [min, max] or a list
-#   of values. At present, YAML list/range support is fully implemented for the
-#   intrusion parameters and ero_option1..10. Geometry/material/thermal list support
-#   will be checked/fixed separately in the CLI mapping.
+#   of values. The same applies in YAML for the numerical parameters in the
+#   geometry_time, materials, thermal_model, intrusion_model, erosion_model and
+#   age_prediction sections (except past_age_increment and the MadTrax kinetic
+#   models), e.g., k_crust: [2.0, 3.0].
 #
 # Main units
 # ----------
