@@ -5476,6 +5476,8 @@ def run_model(params):
         print(f"- Initial dimensionless heat production: {init_nd_hp:.2f}")
 
     # Create arrays to store elevation history
+    # (the elevation at the start of the model is updated below, after any mantle
+    # lithosphere removal at the start of the model)
     elev_list = []
     time_list = []
     elev_list.append(0.0)
@@ -5604,9 +5606,19 @@ def run_model(params):
             density_init, x, dx, moho_depth, params["rho_a"], max_depth
         )
 
-        # Store initial LAB depth
+        # Store initial LAB depth and the surface elevation at the start of the
+        # model. The elevations are relative to the elevation for the initial
+        # (steady-state) temperatures, so the elevation at the start of the model
+        # differs from zero only if mantle lithosphere is removed at the start.
         if j == 0:
             lab_depths.append(lab_depth)
+            density_start = update_density(rho, alphav, temp_prev)
+            elev_list[0] = (
+                calculate_isostatic_elevation(
+                    density_start, x, dx, moho_depth, params["rho_a"], max_depth
+                )
+                - elev_init
+            )
 
         # Find starting depth if using only a one-pass erosion type
         if num_pass == 1:
@@ -7756,7 +7768,7 @@ def run_model(params):
                 f"{params['removal_end_time']:.4f},{params['ero_type']},{params['ero_option1']:.4f},"
                 f"{params['ero_option2']:.4f},{params['ero_option3']:.4f},{params['ero_option4']:.4f},"
                 f"{params['ero_option5']:.4f},{params['ero_option6']:.4f},{params['ero_option7']:.4f},{params['ero_option8']:.4f},{params['ero_option9']:.4f},{params['ero_option10']:.4f},{params['mantle_velocity']:.4f},{params['init_moho_depth']:.4f},{init_moho_temp:.4f},"
-                f"{init_heat_flow:.4f},{elev_list[1] / kilo2base(1):.4f},{init_nd_hp:.4f},{moho_depth / kilo2base(1):.4f},"
+                f"{init_heat_flow:.4f},{elev_list[0] / kilo2base(1):.4f},{init_nd_hp:.4f},{moho_depth / kilo2base(1):.4f},"
                 f"{final_moho_temp:.4f},{final_heat_flow:.4f},{elev_list[-1] / kilo2base(1):.4f},{final_nd_hp:.4f},"
                 f"{exhumation_magnitude:.4f},{peclet.mean():.4f},{peclet.min():.4f},{peclet.max():.4f},{params['ap_rad']:.4f},{params['ap_uranium']:.4f},"
                 f"{params['ap_thorium']:.4f},{params['zr_rad']:.4f},{params['zr_uranium']:.4f},"

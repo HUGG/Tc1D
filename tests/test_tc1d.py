@@ -3843,24 +3843,22 @@ class TestInversionModelErrors:
 
 
 class TestElevationHistory:
-    @pytest.mark.parametrize(
-        "plot_ma, expected",
-        [(True, np.linspace(1.0, 0.0, 51)), (False, np.linspace(0.0, 1.0, 51))],
-    )
-    def test_times(self, monkeypatch, tmp_path, plot_ma, expected):
-        """The elevation history should include the initial elevation and the
-        elevation at the end of each time step (50 time steps of 20 kyr)."""
+    @staticmethod
+    def _elevation_history(monkeypatch, tmp_path, **kwargs):
+        """Runs a short forward model and returns the times and elevations in the
+        elevation history plot."""
         import matplotlib
         import matplotlib.pyplot as plt
 
         matplotlib.use("Agg")
-        times = {}
+        history = {}
         savefig = plt.savefig
 
         def capture_savefig(filename, *args, **kwargs):
-            # Times plotted in the elevation history plot
             if "elev_hist" in str(filename):
-                times["elevation"] = plt.gcf().axes[0].lines[0].get_xdata()
+                line = plt.gcf().axes[0].lines[0]
+                history["times"] = line.get_xdata()
+                history["elevations"] = line.get_ydata()
             savefig(filename, *args, **kwargs)
 
         monkeypatch.setattr(plt, "savefig", capture_savefig)
@@ -3870,11 +3868,43 @@ class TestElevationHistory:
             calc_ages=False,
             plot_results=True,
             plot_elevation_history=True,
-            plot_ma=plot_ma,
             save_plots=True,
             display_plots=False,
+            **kwargs,
         )
-        np.testing.assert_allclose(times["elevation"], expected, atol=1.0e-12)
+        return history["times"], history["elevations"]
+
+    @pytest.mark.parametrize(
+        "plot_ma, expected",
+        [(True, np.linspace(1.0, 0.0, 51)), (False, np.linspace(0.0, 1.0, 51))],
+    )
+    def test_times(self, monkeypatch, tmp_path, plot_ma, expected):
+        """The elevation history should include the initial elevation and the
+        elevation at the end of each time step (50 time steps of 20 kyr)."""
+        times, _ = self._elevation_history(monkeypatch, tmp_path, plot_ma=plot_ma)
+        np.testing.assert_allclose(times, expected, atol=1.0e-12)
+
+    @pytest.mark.parametrize("removal_fraction", [0.0, 0.5])
+    def test_initial_elevation(self, monkeypatch, tmp_path, removal_fraction):
+        """The elevation at the start of the model (relative to the initial
+        steady-state temperatures) is zero, unless mantle lithosphere is removed
+        at the start of the model. The log file uses the same value."""
+        _, elevations = self._elevation_history(
+            monkeypatch,
+            tmp_path,
+            removal_fraction=removal_fraction,
+            removal_start_time=0.0,
+            log_output=True,
+        )
+        if removal_fraction > 0.0:
+            # Uplift from replacing the removed mantle lithosphere with hotter
+            # asthenosphere
+            assert elevations[0] > 100.0
+        else:
+            assert elevations[0] == 0.0
+        header, data = TestLogFile._read_log(tmp_path / "csv" / "tc1d_run_log.csv")
+        initial = float(dict(zip(header, data[0]))["Initial surface elevation (km)"])
+        assert initial == pytest.approx(elevations[0] / 1000.0, abs=1.0e-4)
 
 
 class TestCalculateErosionRate:
