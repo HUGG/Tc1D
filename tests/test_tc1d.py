@@ -9,6 +9,8 @@ import tc1d.tc1d_cli as tc1d_cli
 from pathlib import Path
 from tc1d.tc1d import yr2sec, myr2sec, kilo2base, milli2base, micro2base
 from tc1d.tc1d import (
+    BATCH_ONLY_PARAMS,
+    SINGLE_VALUE_PARAMS,
     mmyr2ms,
     deg2rad,
     round_to_base,
@@ -157,6 +159,20 @@ age calculations are in test_ages.py.
 - batch_run_mcmc?
 - run_model?
 """
+
+
+def prep_model_batch_keys():
+    """Returns the names of the parameters that can have more than one value
+    (batch_keys in prep_model()) without running prep_model()."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(prep_model)))
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "batch_keys"
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError("Could not find batch_keys in prep_model().")
 
 
 def run_forward(monkeypatch, tmp_path, **kwargs):
@@ -1137,6 +1153,9 @@ class TestCheckRunType:
         check_run_type(self._params("forward"), {"ero_option1": [5.0]})
         with pytest.raises(ValueError, match="Run type 'forward'.*ero_option1"):
             check_run_type(self._params("forward"), {"ero_option1": [5.0, 10.0]})
+        # Parameters are given using their input names (length, not max_depth)
+        with pytest.raises(ValueError, match="multiple values were given for: length"):
+            check_run_type(self._params("forward"), {"max_depth": [100.0, 125.0]})
 
     def test_batch(self):
         check_run_type(self._params("batch"), {"ero_option1": [5.0, 10.0, 20.0]})
@@ -1185,6 +1204,57 @@ class TestCheckRunType:
         else:
             with pytest.raises(ValueError, match=message):
                 check_run_type(params, batch_params)
+
+    def test_parameter_groups_are_batch_parameters(self):
+        # Every parameter in BATCH_ONLY_PARAMS and SINGLE_VALUE_PARAMS can be
+        # given more than one value in prep_model()
+        batch_keys = set(prep_model_batch_keys())
+        assert set(BATCH_ONLY_PARAMS) <= batch_keys
+        assert set(SINGLE_VALUE_PARAMS) <= batch_keys
+
+    @pytest.mark.parametrize("key", prep_model_batch_keys())
+    def test_parameter_ranges(self, key):
+        """Batch-only parameters can have more than one value in batch runs, but
+        cannot be inverted. All other parameters (except those that must have a
+        single value) can also be inverted."""
+        if key in SINGLE_VALUE_PARAMS:
+            pytest.skip("Parameters with a single value are tested separately")
+        batch_params = {key: [1.0, 2.0]}
+        check_run_type(self._params("batch"), batch_params)
+        name = {"max_depth": "length", "t_total": "time"}.get(key, key)
+        for run_type in ["na", "mcmc"]:
+            if key in BATCH_ONLY_PARAMS:
+                with pytest.raises(
+                    ValueError, match=rf"'{run_type}' cannot invert for {name}\."
+                ):
+                    check_run_type(self._params(run_type), batch_params)
+            else:
+                check_run_type(self._params(run_type), batch_params)
+
+    @pytest.mark.parametrize("run_type", ["forward", "batch", "na", "mcmc"])
+    def test_single_value_params(self, run_type):
+        batch_params = {"ero_type": [1, 2], "ero_option1": [1.0, 2.0]}
+        with pytest.raises(
+            ValueError, match="Only one value can be given for ero_type"
+        ):
+            check_run_type(self._params(run_type), batch_params)
+
+    @pytest.mark.parametrize(
+        "run_type, sections, message",
+        [
+            ("mcmc", {"geometry_time": {"nx": [21, 31]}}, "cannot invert for nx"),
+            ("na", {"age_prediction": {"ap_rad": [40.0, 80.0]}}, "invert for ap_rad"),
+            ("batch", {"erosion_model": {"ero_type": [1, 2]}}, "for ero_type"),
+        ],
+    )
+    def test_cli_parameter_ranges(
+        self, monkeypatch, tmp_path, run_type, sections, message
+    ):
+        erosion_model = {"ero_type": 1, "ero_option1": [1.0, 5.0]}
+        erosion_model.update(sections.pop("erosion_model", {}))
+        config = cli_config(run_type, erosion_model, **sections)
+        with pytest.raises(ValueError, match=message):
+            run_cli(monkeypatch, tmp_path, config)
 
     @pytest.mark.parametrize("run_type", ["na", "mcmc"])
     def test_cli_inversion_without_measured_ages(self, monkeypatch, tmp_path, run_type):

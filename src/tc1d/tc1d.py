@@ -3198,14 +3198,56 @@ def create_output_directory(wd, dir=""):
     return newdir
 
 
+# This is the list of parameters that can have more than one value in batch runs,
+# but cannot be inverted in NA and MCMC inversions. These are not able to be used
+# for inversion because they define the model design and/or numerical solution,
+# or the grain properties used for the predicted ages (which would be overridden
+# by values from an age data file).
+BATCH_ONLY_PARAMS = [
+    "max_depth",
+    "nx",
+    "t_total",
+    "dt",
+    "solution_type",
+    "bc_type",
+    "ap_rad",
+    "ap_uranium",
+    "ap_thorium",
+    "zr_rad",
+    "zr_uranium",
+    "zr_thorium",
+]
+
+# Parameters that must have a single value for all run types, including the reason
+# for this status
+SINGLE_VALUE_PARAMS = {
+    "ero_type": (
+        "the erosion model options (ero_option1 to ero_option10) have different "
+        "meanings for each erosion model type"
+    ),
+}
+
+# Names of the parameters in tc1d-cli and YAML input files that differ from the
+# names used internally
+INPUT_PARAM_NAMES = {"max_depth": "length", "t_total": "time"}
+
+
+def _input_names(keys: list) -> str:
+    """Returns the input names of the given parameters as a comma-separated list."""
+    return ", ".join(INPUT_PARAM_NAMES.get(key, key) for key in keys)
+
+
 def check_run_type(params: dict, batch_params: dict) -> None:
     """Checks that the run type is consistent with the model parameter values.
 
+    - all run types: the parameters in SINGLE_VALUE_PARAMS (ero_type) must have
+      only one value
     - forward: all parameters must have a single value
     - batch: at least one parameter must have more than one value
-    - na/mcmc: at least one parameter range must be given to invert, each range
-      must have two values (minimum and maximum), and ages must be calculated and
-      at least one measured age must be provided.
+    - na/mcmc: (1) at least one parameter range must be given to invert, (2) each
+      range must have two values (minimum and maximum), (3) the parameters in
+      BATCH_ONLY_PARAMS cannot be inverted, and (4) ages must be calculated and at
+      least one measured age must be provided.
 
     Parameters
     ----------
@@ -3232,10 +3274,19 @@ def check_run_type(params: dict, batch_params: dict) -> None:
     # Find parameters with more than one value
     multi_value_params = [key for key, value in batch_params.items() if len(value) > 1]
 
+    # Some parameters must have a single value for all run types
+    for key in multi_value_params:
+        if key in SINGLE_VALUE_PARAMS:
+            raise ValueError(
+                f"Only one value can be given for {_input_names([key])}, as "
+                f"{SINGLE_VALUE_PARAMS[key]}, but {len(batch_params[key])} values "
+                "were given."
+            )
+
     if run_type == "forward" and len(multi_value_params) > 0:
         raise ValueError(
             "Run type 'forward' requires a single value for each parameter but "
-            f"multiple values were given for: {', '.join(multi_value_params)}. "
+            f"multiple values were given for: {_input_names(multi_value_params)}. "
             "Use run type 'batch' to run a model for each combination of a list of values."
         )
 
@@ -3246,12 +3297,23 @@ def check_run_type(params: dict, batch_params: dict) -> None:
         )
 
     if run_type in ["na", "mcmc"]:
+        # Some parameters can only have more than one value in batch runs
+        batch_only = [key for key in multi_value_params if key in BATCH_ONLY_PARAMS]
+        if len(batch_only) > 0:
+            raise ValueError(
+                f"Run type '{run_type}' cannot invert for {_input_names(batch_only)}. "
+                "Parameters that define the model design, numerical solution, or "
+                "the grain properties for the predicted ages "
+                f"({_input_names(BATCH_ONLY_PARAMS)}), can only be given more than "
+                "one value in batch runs (run type 'batch')."
+            )
+
         # Parameter ranges must be given as [minimum, maximum]
         for key in multi_value_params:
             if len(batch_params[key]) != 2:
                 raise ValueError(
                     f"Run type '{run_type}' requires two parameter values in a range "
-                    f"(minimum and maximum), but {key} has "
+                    f"(minimum and maximum), but {_input_names([key])} has "
                     f"{len(batch_params[key])} values."
                 )
 

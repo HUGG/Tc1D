@@ -12,11 +12,17 @@
 # - Do not define the same YAML key twice: the last occurrence wins.
 # - Parameters omitted from YAML fall back to tc1d-cli defaults.
 # - For forward runs, use scalar values.
-# - For batch/inverse-capable parameters, the CLI convention is [min, max] or a list
-#   of values. The same applies in YAML for the numerical parameters in the
-#   geometry_time, materials, thermal_model, intrusion_model, erosion_model and
-#   age_prediction sections (except past_age_increment and the MadTrax kinetic
-#   models), e.g., k_crust: [2.0, 3.0].
+# - For batch runs, a list of values can be given (e.g., k_crust: [2.0, 3.0]) for
+#   the numerical parameters in the geometry_time, materials, thermal_model,
+#   intrusion_model, erosion_model and age_prediction sections, except ero_type,
+#   past_age_increment and the MadTrax kinetic models. A model is run for each
+#   combination of values (all permutations).
+# - For NA and MCMC inversions, the parameters to invert are given as a range
+#   [min, max]. This is possible for the same parameters as for batch runs, except
+#   length, nx, time, dt, solution_type, bc_type, ap_rad, ap_uranium, ap_thorium,
+#   zr_rad, zr_uranium and zr_thorium, which can only be explored in batch runs.
+# - Only one erosion model type (ero_type) can be used, as the erosion model options
+#   (ero_option1 to ero_option10) have different meanings for each type.
 #
 # Main units
 # ----------
