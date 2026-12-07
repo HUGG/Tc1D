@@ -8,7 +8,7 @@ dependencies:
   - neighpy
   - numpy
   - pandas
-  - python>=3.13
+  - python=3.13
   - schwimmbad
   - scikit-learn
   - scipy
