@@ -4,12 +4,11 @@ channels:
 dependencies:
   - corner
   - emcee
-  - matplotlib
+  - matplotlib-base
   - neighpy
   - numpy
   - pandas
   - python=3.13
-  - schwimmbad
   - scikit-learn
   - scipy
   - pip
