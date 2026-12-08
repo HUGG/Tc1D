@@ -1,3 +1,4 @@
 #!/bin/bash
 export PYTHON_CPU_COUNT=2
+export MALLOC_TRIM_THRESHOLD_=131072
 exec "$@"
